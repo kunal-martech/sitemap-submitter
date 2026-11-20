@@ -40,7 +40,7 @@ REPORTS = os.path.join(DATA, "reports")
 API = os.environ.get("SEARCH_CONSOLE_API", "https://www.googleapis.com/webmasters/v3")
 TOKEN_URL = os.environ.get("GOOGLE_TOKEN_URL", "https://oauth2.googleapis.com/token")
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
-SCOPE = "https://www.googleapis.com/auth/webmasters"
+SCOPE = "https://www.googleapis.com/auth/webmasters openid email"
 UA = "Mozilla/5.0 (compatible; SitemapCheck/1.1)"
 SITEMAP_LIMIT = 52_428_800              # 50MB uncompressed (sitemaps.org)
 MAX_URLS = 50_000
@@ -517,10 +517,22 @@ def setup(client_path, open_browser=True):
                                 "grant_type": "authorization_code", "code_verifier": verifier})
     if "refresh_token" not in tok:
         raise SetupError("Google did not return a lasting login. Remove this app's access in your Google account and run setup again.")
+    email = id_email(tok.get("id_token", ""))
+    if "webmasters" not in tok.get("scope", "webmasters"):
+        raise SetupError("Search Console access was not allowed on Google's screen. Run setup again and tick the Search Console box.")
     save_private(TOKEN_FILE, {"client_id": client["client_id"], "client_secret": client["client_secret"],
                               "refresh_token": tok["refresh_token"], "access_token": tok.get("access_token"),
-                              "expires_at": time.time() + int(tok.get("expires_in", 0)) - 60})
-    print("Saved. The login is stored in", TOKEN_FILE, "(readable only by you).")
+                              "expires_at": time.time() + int(tok.get("expires_in", 0)) - 60, "email": email})
+    print(f"Signed in as {email or 'an unknown account'}. The login is stored in {TOKEN_FILE} (readable only by you).")
+
+
+def id_email(id_token):
+    """The account email inside Google's sign-in token (only read, never sent anywhere)."""
+    try:
+        payload = id_token.split(".")[1]
+        return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))).get("email", "")
+    except (IndexError, ValueError):
+        return ""
 
 
 class GoogleError(Exception):
@@ -861,14 +873,18 @@ def main(argv):
             setup(pos[0])
             return 0
         if cmd == "sites":
-            entries = Google().sites()
+            g = Google()
+            entries = g.sites()
+            if not opts["json"] and g.tok.get("email"):
+                print("Google account:", g.tok["email"])
             if opts["json"]:
                 print(json.dumps(entries, indent=1))
             else:
                 for e in sorted(entries, key=lambda e: e.get("siteUrl", "")):
                     print(f"{e.get('siteUrl'):45} {e.get('permissionLevel', '').replace('site', '')}")
                 if not entries:
-                    print("No Search Console properties under this Google account.")
+                    print("No Search Console properties under this Google account. If your client sites are in another "
+                          "account, run setup again and pick that account.")
             return 0
         if cmd not in ("check", "run"):
             raise SetupError(f"Unknown command '{cmd}'. Use check, setup, sites or run.")
