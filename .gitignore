@@ -1,0 +1,6 @@
+data/
+sites.txt
+__pycache__/
+*.pyc
+.DS_Store
+client_secret*.json
