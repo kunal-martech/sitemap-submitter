@@ -34,7 +34,7 @@ def serve(handler_fn):
             self.end_headers()
             self.wfile.write(body)
 
-        do_GET = do_PUT = do_POST = _go
+        do_GET = do_PUT = do_POST = do_DELETE = _go
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
     srv.daemon_threads = True
@@ -171,7 +171,7 @@ class GoogleFlow(unittest.TestCase):
     """Fake Search Console: records submissions and serves the sitemap list."""
 
     def setUp(self):
-        self.submitted, self.listed, self.perm = [], {}, "siteOwner"
+        self.submitted, self.listed, self.perm, self.removed = [], {}, "siteOwner", []
         test = self
 
         def api(req):
@@ -184,6 +184,11 @@ class GoogleFlow(unittest.TestCase):
                 return 200, {"Content-Type": "application/json"}, json.dumps({"siteEntry": [{"siteUrl": test.prop, "permissionLevel": test.perm}]})
             if path.endswith("/sitemaps") and req.command == "GET":
                 return 200, {"Content-Type": "application/json"}, json.dumps({"sitemap": list(test.listed.values())})
+            if "/sitemaps/" in path and req.command == "DELETE":
+                sm = path.split("/sitemaps/", 1)[1]
+                test.listed.pop(sm, None)
+                test.removed.append(sm)
+                return 204, {}, ""
             if "/sitemaps/" in path and req.command == "PUT":
                 if test.perm == "siteRestrictedUser":
                     return 403, {}, json.dumps({"error": {"message": "forbidden"}})
@@ -225,6 +230,14 @@ class GoogleFlow(unittest.TestCase):
         self.assertIn("changed", r["google"]["submitted"][0]["why"])
         S.run([self.base], force=True)
         self.assertEqual(len(self.submitted), 3)
+
+    def test_remove_only_listed_sitemaps(self):
+        old = self.base + "/old.xml"
+        self.listed[old] = {"path": old}
+        self.assertEqual(S.main(["remove", self.prop, old]), 0)
+        self.assertEqual(self.removed, [old])
+        self.assertEqual(S.main(["remove", self.prop, self.base + "/never-listed.xml"]), 2)
+        self.assertEqual(S.main(["remove", self.prop]), 2)
 
     def test_dry_run_sends_nothing(self):
         r = S.run([self.base], dry_run=True)[0]
