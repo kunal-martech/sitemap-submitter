@@ -6,6 +6,7 @@ through the official Search Console API. Python standard library only.
   python3 sitemap_submitter.py setup CLIENT.json     one-time Google login in your browser
   python3 sitemap_submitter.py sites                 Search Console properties you can access
   python3 sitemap_submitter.py run [--force] [--dry-run]   check, read Google's status, submit what changed
+  python3 sitemap_submitter.py remove PROPERTY SITEMAP_URL  take a dead sitemap off Search Console's list
 Common options: --site example.com (one site only), --sites FILE, --json
 Exit codes: 0 all fine, 1 problems found, 2 setup or input error.
 """
@@ -590,7 +591,7 @@ class Google:
         for attempt in range(3):
             try:
                 req = request.Request(API + path, method=method, headers={"Authorization": "Bearer " + self.token()},
-                                      data=b"" if method == "PUT" else None)
+                                      data=b"" if method in ("PUT", "DELETE") else None)
                 with request.urlopen(req, timeout=TIMEOUT, context=ssl_context()) as r:
                     raw = r.read()
                     return json.loads(raw) if raw.strip() else {}
@@ -619,6 +620,10 @@ class Google:
 
     def submit(self, prop, sitemap_url):
         self.call("PUT", f"/sites/{parse.quote(prop, safe='')}/sitemaps/{parse.quote(sitemap_url, safe='')}")
+
+    def remove(self, prop, sitemap_url):
+        """Remove a sitemap from Search Console's list (the file on the website is not touched)."""
+        self.call("DELETE", f"/sites/{parse.quote(prop, safe='')}/sitemaps/{parse.quote(sitemap_url, safe='')}")
 
 
 PERM_RANK = {"siteOwner": 3, "siteFullUser": 2, "siteRestrictedUser": 1, "siteUnverifiedUser": 0}
@@ -901,8 +906,20 @@ def main(argv):
                     print("No Search Console properties under this Google account. If your client sites are in another "
                           "account, run setup again and pick that account.")
             return 0
+        if cmd == "remove":
+            if len(pos) != 2:
+                raise SetupError("Usage: python3 sitemap_submitter.py remove PROPERTY SITEMAP_URL  "
+                                 "(e.g. remove sc-domain:example.com https://example.com/old-sitemap.xml)")
+            g = Google()
+            known = [k.get("path") for k in g.sitemaps(pos[0])]
+            if pos[1] not in known:
+                raise SetupError(f"{pos[1]} is not in the Sitemaps list of {pos[0]}. Listed: " + (", ".join(known) or "none"))
+            g.remove(pos[0], pos[1])
+            print(f"Removed {pos[1]} from Search Console ({pos[0]}). The file on the website was not changed; "
+                  "to undo, run the tool with --force or submit it again in Search Console.")
+            return 0
         if cmd not in ("check", "run"):
-            raise SetupError(f"Unknown command '{cmd}'. Use check, setup, sites or run.")
+            raise SetupError(f"Unknown command '{cmd}'. Use check, setup, sites, run or remove.")
         reports = run(read_sites(opts["sites"], opts["site"]), use_google=(cmd == "run"),
                       force=opts["force"], dry_run=opts["dry-run"])
         text = report_text(reports, dry_run=opts["dry-run"])
