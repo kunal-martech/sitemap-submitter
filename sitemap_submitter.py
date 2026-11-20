@@ -504,7 +504,11 @@ def setup(client_path, open_browser=True):
         "prompt": "consent select_account", "state": state})
     print("Opening Google sign-in in your browser. If it does not open, visit:\n" + url + "\n")
     if open_browser:
-        webbrowser.open(url)
+        opened = False
+        if sys.platform == "darwin" and os.path.exists("/Applications/Google Chrome.app"):
+            opened = subprocess.run(["open", "-a", "Google Chrome", url], capture_output=True).returncode == 0
+        if not opened:
+            webbrowser.open(url)
     deadline = time.time() + 300
     while "code" not in got and "error" not in got and time.time() < deadline:
         srv.timeout = max(1, deadline - time.time())
