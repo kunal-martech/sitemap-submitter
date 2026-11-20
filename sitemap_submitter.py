@@ -501,7 +501,7 @@ def setup(client_path, open_browser=True):
     url = AUTH_URL + "?" + parse.urlencode({
         "client_id": client["client_id"], "redirect_uri": redirect, "response_type": "code", "scope": SCOPE,
         "code_challenge": challenge, "code_challenge_method": "S256", "access_type": "offline",
-        "prompt": "consent", "state": state})
+        "prompt": "consent select_account", "state": state})
     print("Opening Google sign-in in your browser. If it does not open, visit:\n" + url + "\n")
     if open_browser:
         webbrowser.open(url)
