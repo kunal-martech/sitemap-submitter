@@ -73,7 +73,7 @@ class Parsing(unittest.TestCase):
         self.assertEqual(S.parse_sitemap(urlset("https://a.com", 3).encode())["kind"], "urlset")
         idx = b'<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><sitemap><loc>https://a.com/s1.xml</loc><lastmod>2026-10-01</lastmod></sitemap></sitemapindex>'
         p = S.parse_sitemap(idx)
-        self.assertEqual((p["kind"], p["children"], p["newest"]), ("index", ["https://a.com/s1.xml"], "2026-10-01"))
+        self.assertEqual((p["kind"], p["children"]), ("index", ["https://a.com/s1.xml"]))
         self.assertEqual(S.parse_sitemap(b"https://a.com/1\nhttps://a.com/2\n")["kind"], "text")
         self.assertIn("web page", S.parse_sitemap(b"<!doctype html><html><body>404</body></html>")["problem"])
         self.assertIn("valid XML", S.parse_sitemap(b"<urlset><url><loc>x</url>")["problem"])
@@ -87,10 +87,10 @@ class Parsing(unittest.TestCase):
             S.site_root("not a site")
 
     def test_fingerprint_changes_with_pages_and_lastmod(self):
-        a = {"url_list": ["https://a.com/1", "https://a.com/2"], "newest": "2026-11-01"}
-        b = {"url_list": ["https://a.com/2", "https://a.com/1"], "newest": "2026-11-01"}
-        c = {"url_list": ["https://a.com/1", "https://a.com/3"], "newest": "2026-11-01"}
-        d = {"url_list": ["https://a.com/1", "https://a.com/2"], "newest": "2026-11-02"}
+        a = {"url_list": ["https://a.com/1", "https://a.com/2"], "lastmods": {"https://a.com/1": "2026-11-01"}}
+        b = {"url_list": ["https://a.com/2", "https://a.com/1"], "lastmods": {"https://a.com/1": "2026-11-01"}}
+        c = {"url_list": ["https://a.com/1", "https://a.com/3"], "lastmods": {"https://a.com/1": "2026-11-01"}}
+        d = {"url_list": ["https://a.com/1", "https://a.com/2"], "lastmods": {"https://a.com/1": "2026-11-02"}}
         self.assertEqual(S.fingerprint(a), S.fingerprint(b))
         self.assertNotEqual(S.fingerprint(a), S.fingerprint(c))
         self.assertNotEqual(S.fingerprint(a), S.fingerprint(d))
@@ -99,8 +99,11 @@ class Parsing(unittest.TestCase):
         entries = [{"siteUrl": "https://example.com/", "permissionLevel": "siteRestrictedUser"},
                    {"siteUrl": "sc-domain:example.com", "permissionLevel": "siteOwner"},
                    {"siteUrl": "sc-domain:other.com", "permissionLevel": "siteOwner"}]
-        self.assertEqual(S.pick_property(entries, "https://www.example.com", "example.com")["siteUrl"], "sc-domain:example.com")
-        self.assertIsNone(S.pick_property(entries, "https://nope.org", "nope.org"))
+        self.assertEqual(S.property_for(entries, "https://www.example.com/sitemap.xml")["siteUrl"], "sc-domain:example.com")
+        self.assertIsNone(S.property_for(entries, "https://nope.org/sitemap.xml"))
+        both = [{"siteUrl": "https://techinfinity.io/", "permissionLevel": "siteOwner"},
+                {"siteUrl": "https://www.techinfinity.io/", "permissionLevel": "siteFullUser"}]
+        self.assertEqual(S.property_for(both, "https://www.techinfinity.io/sitemap.xml")["siteUrl"], "https://www.techinfinity.io/")
         self.assertTrue(S.property_covers("sc-domain:example.com", "https://blog.example.com/sitemap.xml"))
         self.assertFalse(S.property_covers("https://example.com/", "https://www.example.com/sitemap.xml"))
         self.assertFalse(S.property_covers("sc-domain:example.com", "https://notexample.com/s.xml"))
@@ -217,7 +220,8 @@ class GoogleFlow(unittest.TestCase):
     def test_dry_run_sends_nothing(self):
         r = S.run([self.base], dry_run=True)[0]
         self.assertEqual(self.submitted, [])
-        self.assertIn("dry run", r["google"]["submitted"][0]["why"])
+        self.assertEqual(r["google"]["submitted"], [])
+        self.assertEqual(r["google"]["would_submit"][0]["why"], "new to Google")
         self.assertFalse(os.path.exists(S.STATE_FILE))
 
     def test_restricted_access_is_explained(self):
@@ -248,6 +252,115 @@ class GoogleFlow(unittest.TestCase):
         self.assertEqual(S.main(["run", "--site"]), 2)
         self.assertEqual(S.main(["run", "--unknown"]), 2)
         self.assertTrue(any(n.endswith(".txt") for n in os.listdir(S.REPORTS)))
+
+
+class ReviewFixes(GoogleFlow):
+    """Defects found by the independent review, each locked in by a test."""
+
+    def test_fake_now_lastmod_does_not_trigger_resubmission(self):
+        def now_sitemap(b):
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())
+            return 200, f'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>{b}/</loc><lastmod>{stamp}</lastmod></url></urlset>'
+        base = site({"/robots.txt": lambda b: (200, f"Sitemap: {b}/s.xml\n"), "/s.xml": now_sitemap})
+        self.prop = base + "/"
+        S.run([base]); time.sleep(1.1); r = S.run([base])[0]
+        self.assertEqual(len(self.submitted), 1)
+        self.assertTrue(any("current time" in w for w in r["warnings"]))
+
+    def test_redirecting_sitemap_submits_final_address_with_clear_advice(self):
+        base = site({"/robots.txt": lambda b: (200, f"Sitemap: {b}/sitemap.xml\n"),
+                     "/sitemap.xml": (301, ""), "/sitemap_index.xml": lambda b: (200, urlset(b, 2))})
+        # the fake site needs a Location header for the redirect
+        def h(req):
+            if req.path == "/robots.txt":
+                return 200, {"Content-Type": "text/plain"}, f"Sitemap: {b2['b']}/sitemap.xml\n"
+            if req.path == "/sitemap.xml":
+                return 301, {"Location": b2["b"] + "/sitemap_index.xml"}, ""
+            if req.path == "/sitemap_index.xml":
+                return 200, {"Content-Type": "application/xml"}, urlset(b2["b"], 2)
+            return 404, {}, ""
+        b2 = {}
+        b2["b"] = serve(h)
+        self.prop = b2["b"] + "/"
+        r = S.run([b2["b"]])[0]
+        self.assertEqual(self.submitted, [b2["b"] + "/sitemap_index.xml"])
+        self.assertTrue(any("Update the Sitemap line" in w for w in r["warnings"]))
+
+    def test_sitemap_outside_property_is_a_reported_problem(self):
+        other = site({"/s.xml": lambda b: (200, urlset(b, 2))})
+        base = site({"/robots.txt": (200, f"Sitemap: {other}/s.xml\n")})
+        self.prop = base + "/"
+        r = S.run([base])[0]
+        self.assertEqual(self.submitted, [])
+        self.assertTrue(r["google"]["errors"])
+        self.assertIn("no Search Console property", S.report_text([r]))
+
+    def test_api_not_enabled_is_explained(self):
+        err = S.GoogleError(403, "Google Search Console API has not been used in project 123 before or it is disabled.", "accessNotConfigured")
+        self.assertIn("not switched on", err.plain())
+        self.assertIn("Run setup again", S.GoogleError(401, "Invalid Credentials").plain())
+        self.assertEqual(S.error_text(b'{"error":"invalid_token"}')[1], "invalid_token")
+
+    def test_restricted_dry_run_is_not_counted_as_submitted(self):
+        self.perm = "siteRestrictedUser"
+        r = S.run([self.base], dry_run=True)[0]
+        self.assertEqual(r["google"]["would_submit"], [])
+        self.assertTrue(r["google"]["errors"])
+
+    def test_index_and_children_listed_in_robots_submit_only_the_index(self):
+        base = site({
+            "/robots.txt": lambda b: (200, f"Sitemap: {b}/index.xml\nSitemap: {b}/a.xml\n"),
+            "/index.xml": lambda b: (200, f'<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><sitemap><loc>{b}/a.xml</loc></sitemap></sitemapindex>'),
+            "/a.xml": lambda b: (200, urlset(b, 2))})
+        self.prop = base + "/"
+        S.run([base])
+        self.assertEqual(self.submitted, [base + "/index.xml"])
+
+
+class RobustnessFixes(unittest.TestCase):
+    def test_bad_child_address_does_not_crash_the_run(self):
+        base = site({"/robots.txt": lambda b: (200, f"Sitemap: {b}/i.xml\n"),
+                     "/i.xml": (200, '<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><sitemap><loc>c.xml</loc></sitemap></sitemapindex>')})
+        reports = S.run([base, "example.com:80a", "https://example.com:99999"], use_google=False)
+        self.assertEqual(len(reports), 3)
+        self.assertTrue(all(r["problems"] for r in reports))
+
+    def test_bom_sitemap_and_robots(self):
+        base = site({"/robots.txt": lambda b: (200, "\ufeff" + f"Sitemap: {b}/s.xml\n"),
+                     "/s.xml": lambda b: (200, b"\xef\xbb\xbf" + urlset(b, 2).encode())})
+        r = S.discover(base)
+        self.assertEqual((r["problems"], r["pages"], r["robots_lists_sitemap"]), ([], 2, True))
+
+    def test_soft_404_guess_does_not_hide_a_working_sitemap(self):
+        base = site({"/sitemap.xml": (200, "<!doctype html><html>not here</html>"), "/sitemap_index.xml": lambda b: (200, urlset(b, 3))})
+        r = S.discover(base)
+        self.assertEqual((r["problems"], r["pages"]), ([], 3))
+
+    def test_size_limit_and_entity_tricks(self):
+        big = b"<urlset>" + b"<!-- " + b"x" * (S.SITEMAP_LIMIT + 10) + b" --></urlset>"
+        base = site({"/robots.txt": lambda b: (200, f"Sitemap: {b}/big.xml.gz\n"), "/big.xml.gz": (200, gzip.compress(big))})
+        self.assertTrue(any("50MB" in p for p in S.discover(base)["problems"]))
+        padded = b'<?xml version="1.0"?>' + b"<!--" + b" " * 7000 + b'-->' + b'<!DOCTYPE x [<!ENTITY a "aa">]><urlset/>'
+        self.assertIn("DOCTYPE", S.parse_sitemap(padded)["problem"])
+
+    def test_other_website_checks(self):
+        r = S.read_sitemap(site({"/s.xml": (200, urlset("https://notexample.com", 1))}) + "/s.xml")
+        self.assertTrue(any("another website" in w for w in r["warnings"]))
+        idx = site({"/i.xml": (200, '<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><sitemap><loc>https://elsewhere.org/a.xml</loc></sitemap></sitemapindex>')})
+        self.assertTrue(any("another website" in p for p in S.read_sitemap(idx + "/i.xml")["problems"]))
+
+    def test_duplicate_sites_and_rss_channel_link(self):
+        f = os.path.join(TMP, "dups.txt")
+        with open(f, "w") as fh:
+            fh.write("example.com\nhttps://example.com/\nwww.example.com\nother.org\n")
+        self.assertEqual(S.read_sites(f), ["example.com", "other.org"])
+        rss = b'<rss><channel><link>https://a.com/</link><item><link>https://a.com/post</link></item></channel></rss>'
+        self.assertEqual(S.parse_sitemap(rss)["entries"], [("https://a.com/post", "")])
+
+    def test_duplicate_locs_are_noted(self):
+        body = urlset("https://a.com", 1).replace("</urlset>", "<url><loc>https://a.com/p0</loc></url></urlset>")
+        r = S.read_sitemap(site({"/s.xml": (200, body)}) + "/s.xml")
+        self.assertTrue(any("more than once" in w for w in r["warnings"]))
 
 
 class Setup(unittest.TestCase):
