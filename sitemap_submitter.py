@@ -690,7 +690,12 @@ def check_with_google(rep, google, props, state, force, dry_run):
         target = s["final_url"] if s["redirect"] and not s["problems"] else s["url"]
         e = property_for(props, target)
         if not e:
-            g["errors"].append(f"no Search Console property under your Google account covers {target}")
+            host = (parse.urlsplit(target).hostname or "").lower()
+            twin = "www." + host if not host.startswith("www.") else host[4:]
+            near = [x["siteUrl"] for x in props if twin in x.get("siteUrl", "").lower() or host in x.get("siteUrl", "").lower()]
+            hint = (f"; your property is {near[0]}, so the sitemap address should use the same www/non-www form "
+                    "(update the Sitemap line in robots.txt), or add a Domain property") if near else ""
+            g["errors"].append(f"no Search Console property under your Google account covers {target}{hint}")
             continue
         prop, perm = e["siteUrl"], e.get("permissionLevel")
         g["property"], g["permission"] = g["property"] or prop, g["permission"] or perm
@@ -712,8 +717,14 @@ def check_with_google(rep, google, props, state, force, dry_run):
             reason = "forced"
         elif target not in known:
             reason = "new to Google"
-        elif state.get(key, {}).get("fingerprint") != fp:
-            reason = "pages changed since the last submission" if key in state else "first run of this tool"
+        elif key not in state:
+            # Google already reads this sitemap; just remember how it looks now, so later changes are noticed.
+            if not dry_run:
+                state[key] = {"fingerprint": fp, "baseline": time.strftime("%Y-%m-%d %H:%M"), "pages": s["urls"]}
+            g["skipped"].append({"sitemap": target, "why": "already known to Google; starting point saved"})
+            continue
+        elif state[key].get("fingerprint") != fp:
+            reason = "pages changed since the last check"
         else:
             g["skipped"].append({"sitemap": target, "why": "unchanged"})
             continue
@@ -821,7 +832,7 @@ def report_text(reports, dry_run=False):
             for s in g["would_submit"]:
                 lines.append(f"    would submit: {s['sitemap']} ({s['why']})")
             for s in g["skipped"]:
-                if s["why"] != "unchanged":
+                if s["why"] not in ("unchanged", "already known to Google; starting point saved"):
                     lines.append(f"    not submitted: {s['sitemap']} ({s['why']})")
             for e in g["errors"]:
                 lines.append(f"    Google problem: {e}")

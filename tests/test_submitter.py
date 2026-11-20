@@ -204,6 +204,15 @@ class GoogleFlow(unittest.TestCase):
                           "/sitemap.xml": lambda b: (200, urlset(b, self.pages["n"]))})
         self.prop = self.base + "/"
 
+    def test_known_sitemap_gets_a_starting_point_not_a_resubmission(self):
+        self.listed[self.base + "/sitemap.xml"] = {"path": self.base + "/sitemap.xml", "errors": "0", "warnings": "0"}
+        r = S.run([self.base])[0]
+        self.assertEqual(self.submitted, [])
+        self.assertIn("starting point", r["google"]["skipped"][0]["why"])
+        self.pages["n"] = 5
+        S.run([self.base])
+        self.assertEqual(self.submitted, [self.base + "/sitemap.xml"])
+
     def test_submits_new_then_only_when_changed(self):
         r = S.run([self.base])[0]
         self.assertEqual(self.submitted, [self.base + "/sitemap.xml"])
