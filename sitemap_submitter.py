@@ -10,9 +10,12 @@ Common options: --site example.com (one site only), --sites FILE, --json
 Exit codes: 0 all fine, 1 problems found, 2 setup or input error.
 """
 import base64
+import codecs
+import datetime as dt
 import gzip
 import hashlib
 import http.server
+import io
 import json
 import os
 import re
@@ -21,14 +24,13 @@ import socket
 import ssl
 import subprocess
 import sys
-import threading
 import time
 import webbrowser
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from urllib import error, parse, request
 
-VERSION = "1.0"
+VERSION = "1.1"
 BASE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.environ.get("SITEMAP_DATA") or os.path.join(BASE, "data")
 SITES_FILE = os.path.join(BASE, "sites.txt")
@@ -39,11 +41,13 @@ API = os.environ.get("SEARCH_CONSOLE_API", "https://www.googleapis.com/webmaster
 TOKEN_URL = os.environ.get("GOOGLE_TOKEN_URL", "https://oauth2.googleapis.com/token")
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 SCOPE = "https://www.googleapis.com/auth/webmasters"
-UA = "Mozilla/5.0 (compatible; SitemapCheck/1.0)"
-MAX_SITEMAP_BYTES = 55_000_000          # the sitemap protocol allows 50MB uncompressed
+UA = "Mozilla/5.0 (compatible; SitemapCheck/1.1)"
+SITEMAP_LIMIT = 52_428_800              # 50MB uncompressed (sitemaps.org)
 MAX_URLS = 50_000
-MAX_CHILDREN = 200                      # sitemaps read from one index
+MAX_CHILDREN = 1000                     # child sitemaps read from one index
 TIMEOUT = 25
+RETRY_WAIT = float(os.environ.get("SITEMAP_RETRY_WAIT", "3"))
+FAKE_LASTMOD_WINDOW = 15 * 60           # a lastmod this close to "now" is the request time, not a real edit
 
 
 class SetupError(Exception):
@@ -83,20 +87,20 @@ def ssl_context():
     return ctx
 
 
-def get(url, max_bytes=MAX_SITEMAP_BYTES, deadline=60, retry=True):
+def get(url, max_bytes=SITEMAP_LIMIT, deadline=60, retry=True):
     """GET a URL, retrying once after a server error or a dropped connection. Never raises."""
     out = _get(url, max_bytes, deadline)
-    if retry and (out["status"] >= 500 or (out["error"] and not out["status"] and "not found" not in out["error"])):
-        time.sleep(float(os.environ.get("SITEMAP_RETRY_WAIT", "3")))
+    if retry and (out["status"] >= 500 or (out["error"] and not out["status"] and out["retryable"])):
+        time.sleep(RETRY_WAIT)
         out = _get(url, max_bytes, deadline)
     return out
 
 
 def _get(url, max_bytes, deadline):
-    out = {"status": 0, "url": url, "body": b"", "type": "", "error": None}
-    req = request.Request(url, headers={"User-Agent": UA, "Accept": "*/*", "Accept-Encoding": "gzip"})
+    out = {"status": 0, "url": url, "body": b"", "type": "", "error": None, "too_big": False, "retryable": False}
     start = time.monotonic()
     try:
+        req = request.Request(url, headers={"User-Agent": UA, "Accept": "*/*", "Accept-Encoding": "gzip"})
         with request.urlopen(req, timeout=TIMEOUT, context=ssl_context()) as r:
             out["status"], out["url"] = r.status, r.geturl()
             out["type"] = r.headers.get("Content-Type", "")
@@ -112,35 +116,39 @@ def _get(url, max_bytes, deadline):
                 size += len(c)
             body = b"".join(chunks)
             if size > max_bytes:
-                out["error"] = "file is larger than the 50MB sitemap limit"
+                out["too_big"] = True
             if r.headers.get("Content-Encoding", "").lower() == "gzip":
-                body = gunzip(body)
+                body, big = gunzip(body, max_bytes)
+                out["too_big"] = out["too_big"] or big
             out["body"] = body
     except error.HTTPError as e:
         out["status"], out["error"] = e.code, f"HTTP {e.code}"
         e.close()
-    except (error.URLError, socket.timeout, TimeoutError, ConnectionError, ssl.SSLError, ValueError) as e:
+    except ValueError as e:                                   # not a usable address, e.g. "c.xml"
+        out["error"] = f"is not a full web address ({str(e)[:60]})"
+    except (error.URLError, socket.timeout, TimeoutError, ConnectionError, ssl.SSLError, OSError) as e:
         reason = getattr(e, "reason", e)
         text = str(reason).lower()
         if "nodename" in text or "name or service" in text or "getaddrinfo" in text:
             out["error"] = "website not found"
         elif "timed out" in text:
-            out["error"] = "the website took too long to respond"
+            out["error"], out["retryable"] = "the website took too long to respond", True
         elif "certificate" in text:
             out["error"] = "the security certificate could not be verified"
         else:
-            out["error"] = f"could not connect ({str(reason)[:80]})"
+            out["error"], out["retryable"] = f"could not connect ({str(reason)[:80]})", True
     return out
 
 
-def gunzip(data):
+def gunzip(data, limit=SITEMAP_LIMIT):
+    """Return (bytes, too_big). Leaves non-gzip data alone."""
     if data[:2] != b"\x1f\x8b":
-        return data
+        return data, False
     try:
-        d = gzip.GzipFile(fileobj=__import__("io").BytesIO(data))
-        return d.read(MAX_SITEMAP_BYTES + 1)
+        raw = gzip.GzipFile(fileobj=io.BytesIO(data)).read(limit + 1)
+        return raw, len(raw) > limit
     except (OSError, EOFError):
-        return data
+        return data, False
 
 
 # --------------------------------------------------------------------------- sitemap reading
@@ -149,17 +157,26 @@ def site_root(site):
     s = site.strip()
     if not re.match(r"^https?://", s, re.I):
         s = "https://" + s
-    p = parse.urlsplit(s)
-    host = (p.hostname or "").lower().rstrip(".")
+    try:
+        p = parse.urlsplit(s)
+        host = (p.hostname or "").lower().rstrip(".")
+        port = p.port
+    except ValueError:
+        raise SetupError(f'"{site}" is not a valid website address.')
     if not host or "." not in host:
         raise SetupError(f'"{site}" is not a website address.')
-    root = f"{p.scheme.lower()}://{host}" + (f":{p.port}" if p.port else "")
+    root = f"{p.scheme.lower()}://{host}" + (f":{port}" if port else "")
     return root, host[4:] if host.startswith("www.") else host
+
+
+def same_site(host, bare):
+    host = (host or "").lower()
+    return host == bare or host.endswith("." + bare)
 
 
 def robots_sitemaps(root):
     r = get(root + "/robots.txt", max_bytes=500_000, deadline=20)
-    text = r["body"].decode("utf-8", "replace") if r["status"] == 200 and not r["error"] else ""
+    text = r["body"].decode("utf-8-sig", "replace") if r["status"] == 200 and not r["error"] else ""
     if re.match(r"\s*<", text):
         text = ""                                    # an HTML page served as robots.txt
     found = []
@@ -175,8 +192,10 @@ def local(tag):
 
 
 def parse_sitemap(body):
-    """Return dict(kind, urls, children, newest, problem). kind: urlset | index | text | feed | invalid."""
-    out = {"kind": "invalid", "urls": [], "children": [], "newest": "", "problem": None}
+    """Return dict(kind, entries [(loc, lastmod)], children, problem, warnings). kind: urlset|index|text|feed|invalid."""
+    out = {"kind": "invalid", "entries": [], "children": [], "problem": None, "warnings": []}
+    if body.startswith(codecs.BOM_UTF8):
+        body = body[len(codecs.BOM_UTF8):]
     head = body[:2000].lstrip().lower()
     if head.startswith(b"<!doctype html") or head.startswith(b"<html") or b"<html" in head[:300]:
         out["problem"] = "returns a web page, not a sitemap"
@@ -184,12 +203,13 @@ def parse_sitemap(body):
     if not head.startswith(b"<"):
         lines = [ln.strip() for ln in body.decode("utf-8", "replace").splitlines() if ln.strip()]
         if lines and all(re.match(r"^https?://\S+$", ln) for ln in lines[:100]):
-            out.update(kind="text", urls=lines)
+            out.update(kind="text", entries=[(ln, "") for ln in lines])
         else:
             out["problem"] = "is not a sitemap (no XML and not a plain list of addresses)"
         return out
-    if b"<!entity" in body[:5000].lower():
-        out["problem"] = "contains XML entity declarations, which sitemaps do not use"
+    low = body.lower()
+    if b"<!doctype" in low or b"<!entity" in low:
+        out["problem"] = "contains a DOCTYPE or entity declarations, which sitemaps must not use"
         return out
     try:
         root = ET.fromstring(body)
@@ -197,9 +217,9 @@ def parse_sitemap(body):
         out["problem"] = f"is not valid XML ({str(e)[:60]})"
         return out
     kind = local(root.tag)
-    newest = ""
     if kind in ("urlset", "sitemapindex"):
-        target = out["urls"] if kind == "urlset" else out["children"]
+        if "sitemaps.org/schemas/sitemap/0.9" not in root.tag:
+            out["warnings"].append("does not use the standard sitemap namespace (xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\")")
         for item in root:
             loc = lastmod = ""
             for el in item:
@@ -209,28 +229,51 @@ def parse_sitemap(body):
                 elif name == "lastmod":
                     lastmod = (el.text or "").strip()
             if loc:
-                target.append(loc)
-            if lastmod > newest:
-                newest = lastmod
+                if kind == "urlset":
+                    out["entries"].append((loc, lastmod))
+                else:
+                    out["children"].append(loc)
         out["kind"] = "urlset" if kind == "urlset" else "index"
     elif kind in ("rss", "feed"):
         for el in root.iter():
-            name = local(el.tag)
-            if name == "link":
-                href = el.get("href") or (el.text or "").strip()
-                if href.startswith("http"):
-                    out["urls"].append(href)
+            if local(el.tag) in ("item", "entry"):
+                for sub in el:
+                    if local(sub.tag) == "link":
+                        href = sub.get("href") or (sub.text or "").strip()
+                        if href.startswith("http"):
+                            out["entries"].append((href, ""))
         out["kind"] = "feed"
     else:
         out["problem"] = f"has an unexpected root element <{kind}>; expected <urlset> or <sitemapindex>"
-    out["newest"] = newest
     return out
 
 
-def read_sitemap(url, depth=0):
+def parse_time(value):
+    """A lastmod with a time of day as a UTC datetime, or None (date-only values are left alone)."""
+    v = value.strip()
+    if "T" not in v:
+        return None
+    v = v.replace("Z", "+00:00")
+    v = re.sub(r"(\.\d{1,6})\d*", r"\1", v)
+    try:
+        t = dt.datetime.fromisoformat(v)
+    except ValueError:
+        return None
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=dt.timezone.utc)
+    return t.astimezone(dt.timezone.utc)
+
+
+def new_report(url):
+    return {"url": url, "final_url": url, "status": None, "kind": "", "urls": 0, "children": [], "problems": [],
+            "warnings": [], "url_list": [], "lastmods": {}, "fake_lastmods": 0, "redirect": None}
+
+
+def read_sitemap(url, depth=0, seen=None):
     """Fetch and validate one sitemap (following an index one level down). Returns a report dict."""
-    rep = {"url": url, "status": None, "kind": "", "urls": 0, "children": [], "newest": "", "problems": [],
-           "warnings": [], "url_list": []}
+    rep = new_report(url)
+    seen = seen if seen is not None else set()
+    seen.add(url)
     r = get(url)
     rep["status"] = r["status"]
     if r["error"] and not r["body"]:
@@ -241,26 +284,38 @@ def read_sitemap(url, depth=0):
         return rep
     if r["error"]:
         rep["problems"].append(r["error"])
-    if parse.urlsplit(r["url"]).path != parse.urlsplit(url).path:
-        rep["warnings"].append(f"redirects to {r['url']}; submit the final address instead")
-    body = gunzip(r["body"]) if url.lower().endswith(".gz") or r["body"][:2] == b"\x1f\x8b" else r["body"]
+    rep["final_url"] = r["url"]
+    a, b = parse.urlsplit(url), parse.urlsplit(r["url"])
+    if (a.scheme, a.netloc.lower(), a.path) != (b.scheme, b.netloc.lower(), b.path):
+        rep["redirect"] = r["url"]
+        if not same_site(b.hostname, (a.hostname or "").lower().removeprefix("www.")):
+            rep["problems"].append(f"redirects to another website ({r['url']})")
+    body, big = (gunzip(r["body"]) if r["body"][:2] == b"\x1f\x8b" else (r["body"], False))
+    if r["too_big"] or big or len(body) > SITEMAP_LIMIT:
+        rep["problems"].append("is larger than the 50MB limit for one sitemap; split it into several files")
+        return rep
     p = parse_sitemap(body)
-    rep["kind"], rep["newest"] = p["kind"], p["newest"]
+    rep["kind"] = p["kind"]
+    rep["warnings"] += p["warnings"]
     if p["problem"]:
         rep["problems"].append(p["problem"])
         return rep
-    host = (parse.urlsplit(url).hostname or "").lower()
+    host = (parse.urlsplit(rep["final_url"]).hostname or "").lower()
+    bare = host.removeprefix("www.")
     if p["kind"] == "index":
-        if not p["children"]:
+        kids = p["children"]
+        if not kids:
             rep["warnings"].append("is an empty sitemap index")
-        if len(p["children"]) > MAX_CHILDREN:
-            rep["warnings"].append(f"lists {len(p['children'])} sitemaps; only the first {MAX_CHILDREN} were read")
+        if len(kids) > MAX_CHILDREN:
+            rep["warnings"].append(f"lists {len(kids)} sitemaps; only the first {MAX_CHILDREN} were read")
+        foreign = [k for k in kids if not same_site(parse.urlsplit(k).hostname, bare)]
+        if foreign:
+            rep["problems"].append(f"lists {len(foreign)} sitemap(s) on another website (e.g. {foreign[0][:80]}); "
+                                   "Google requires them on the same site")
         if depth == 0:
-            kids = p["children"][:MAX_CHILDREN]
+            todo = [k for k in kids[:MAX_CHILDREN] if k not in seen and k not in foreign]
             with ThreadPoolExecutor(max_workers=6) as pool:
-                rep["children"] = list(pool.map(lambda u: read_sitemap(u, depth + 1), kids))
-            rep["urls"] = sum(k["urls"] for k in rep["children"])
-            rep["url_list"] = [u for k in rep["children"] for u in k["url_list"]]
+                rep["children"] = list(pool.map(lambda u: read_sitemap(u, depth + 1, seen), todo))
             for k in rep["children"]:
                 if k["kind"] == "index":
                     rep["warnings"].append(f"{k['url']} is an index inside an index; Google does not read nested indexes")
@@ -268,22 +323,34 @@ def read_sitemap(url, depth=0):
                     rep["problems"].append(f"child sitemap {k['url']} " + "; ".join(k["problems"]))
                 for w in k["warnings"]:
                     rep["warnings"].append(f"child sitemap {k['url']} {w}")
-                if k["newest"] > rep["newest"]:
-                    rep["newest"] = k["newest"]
+                rep["url_list"] += k["url_list"]
+                rep["lastmods"].update(k["lastmods"])
+                rep["fake_lastmods"] += k["fake_lastmods"]
+            rep["urls"] = len(rep["url_list"])
         return rep
-    urls = p["urls"]
+
+    urls = [loc for loc, _ in p["entries"]]
     rep["urls"], rep["url_list"] = len(urls), urls
+    now = dt.datetime.now(dt.timezone.utc)
+    for loc, lm in p["entries"]:
+        t = parse_time(lm) if lm else None
+        if t is not None and abs((now - t).total_seconds()) <= FAKE_LASTMOD_WINDOW:
+            rep["fake_lastmods"] += 1                   # set to the time of the request; not a real change date
+        elif lm:
+            rep["lastmods"][loc] = lm
     if not urls:
         rep["warnings"].append("is empty (lists no pages); fine if that section has no pages yet")
     if len(urls) > MAX_URLS:
         rep["problems"].append(f"lists {len(urls)} pages; the limit is {MAX_URLS} per sitemap")
-    bare = host[4:] if host.startswith("www.") else host
-    foreign = [u for u in urls if not ((parse.urlsplit(u).hostname or "").lower().endswith(bare))]
-    if foreign:
-        rep["warnings"].append(f"{len(foreign)} pages are on another website (e.g. {foreign[0][:80]})")
+    dupes = len(urls) - len(set(urls))
+    if dupes:
+        rep["warnings"].append(f"lists {dupes} page address(es) more than once")
     relative = [u for u in urls if not re.match(r"^https?://", u, re.I)]
     if relative:
         rep["problems"].append(f"{len(relative)} addresses are not full URLs (e.g. {relative[0][:60]})")
+    foreign = [u for u in urls if re.match(r"^https?://", u, re.I) and not same_site(parse.urlsplit(u).hostname, bare)]
+    if foreign:
+        rep["warnings"].append(f"{len(foreign)} pages are on another website (e.g. {foreign[0][:80]})")
     return rep
 
 
@@ -299,40 +366,52 @@ def discover(site):
             rep["problems"].append(f"the website could not be reached: {r2['error']}")
             return rep
     rep["robots_lists_sitemap"] = bool(declared)
-    candidates = declared or [root + "/sitemap.xml", root + "/sitemap_index.xml", root + "/wp-sitemap.xml"]
-    seen = set()
-    for url in candidates:
-        if url in seen:
-            continue
-        seen.add(url)
-        s = read_sitemap(url)
-        if not declared and s["status"] in (404, 410, None) and not s["urls"] and not s["children"]:
-            continue                                  # a guessed address that simply doesn't exist
-        rep["sitemaps"].append(s)
-        if not declared and not s["problems"]:
-            break                                     # one working sitemap at a standard address is enough
-    if not rep["sitemaps"]:
-        rep["problems"].append("no sitemap found (checked robots.txt, /sitemap.xml, /sitemap_index.xml, /wp-sitemap.xml)")
-    elif not declared:
-        rep["warnings"].append("robots.txt does not list the sitemap; add a 'Sitemap:' line so every search engine finds it")
+    if declared:
+        for url in declared:
+            rep["sitemaps"].append(read_sitemap(url))
+    else:
+        tried = []
+        for url in (root + "/sitemap.xml", root + "/sitemap_index.xml", root + "/wp-sitemap.xml"):
+            s = read_sitemap(url)
+            if not s["problems"] and (s["urls"] or s["children"]):
+                rep["sitemaps"].append(s)              # the first working standard address is enough
+                break
+            if s["status"] not in (404, 410, 0) or (s["status"] == 0 and "not found" not in " ".join(s["problems"])):
+                tried.append(s)
+        if not rep["sitemaps"]:
+            if tried:
+                rep["sitemaps"].append(tried[0])       # report the guessed address that exists but is broken
+            else:
+                rep["problems"].append("no sitemap found (checked robots.txt, /sitemap.xml, /sitemap_index.xml, /wp-sitemap.xml)")
+        if rep["sitemaps"] and not rep["sitemaps"][0]["problems"]:
+            rep["warnings"].append("robots.txt does not list the sitemap; add a 'Sitemap:' line (most SEO plugins have a setting) so every search engine finds it")
+
     in_index = {k["url"] for s in rep["sitemaps"] for k in s["children"]}
     for s in rep["sitemaps"]:
-        if s["url"] in in_index:
-            continue                                  # already reported as part of its index
+        s["is_child"] = s["url"] in in_index
+        if s["is_child"]:
+            continue                                   # already reported as part of its index
         for p in s["problems"]:
             rep["problems"].append(f"{s['url']} {p}")
         for w in s["warnings"]:
             rep["warnings"].append(f"{s['url']} {w}")
+        if s["redirect"] and not s["problems"]:
+            where = "robots.txt lists" if declared else "The standard address"
+            rep["warnings"].append(f"{where} {s['url']}, which redirects to {s['redirect']}. Update the Sitemap line "
+                                   f"(in robots.txt or the SEO plugin's sitemap setting) to the final address; "
+                                   f"this tool submits the final address to Google.")
+        if s["fake_lastmods"]:
+            rep["warnings"].append(f"{s['url']}: {s['fake_lastmods']} page(s) show the current time as their last-modified "
+                                   "date; Google ignores dates that don't match real changes, so fix the site to use real edit dates")
     rep["pages"] = len({u for s in rep["sitemaps"] for u in s["url_list"]})
     return rep
 
 
 def fingerprint(sitemap_report):
-    """Changes when the list of pages or the newest lastmod changes; used to decide whether to resubmit."""
+    """Changes when pages are added or removed or a real last-modified date changes (fake 'now' dates are ignored)."""
     h = hashlib.sha256()
     for u in sorted(set(sitemap_report["url_list"])):
-        h.update(u.encode("utf-8", "replace") + b"\n")
-    h.update(sitemap_report["newest"].encode())
+        h.update(f"{u}\t{sitemap_report['lastmods'].get(u, '')}\n".encode("utf-8", "replace"))
     return h.hexdigest()[:20]
 
 
@@ -344,7 +423,7 @@ def load_client(path):
     except (OSError, ValueError):
         raise SetupError(f"Could not read the Google client file {path}. Download it from Google Cloud "
                          "(APIs & Services > Credentials > your Desktop client > Download JSON).")
-    c = data.get("installed") or data.get("web")
+    c = data.get("installed") or data.get("web") if isinstance(data, dict) else None
     if not c or "client_id" not in c:
         raise SetupError("That file is not a Google OAuth client. Create a 'Desktop app' OAuth client and download its JSON.")
     if "installed" not in data:
@@ -361,6 +440,22 @@ def save_private(path, data):
     os.chmod(path, 0o600)
 
 
+def error_text(raw):
+    """Google's error message from an error body, whatever its shape."""
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return "", ""
+    err = data.get("error") if isinstance(data, dict) else None
+    if isinstance(err, dict):
+        reasons = " ".join(str(e.get("reason", "")) for e in err.get("errors", []) if isinstance(e, dict))
+        details = " ".join(str(d.get("reason", "")) for d in err.get("details", []) if isinstance(d, dict))
+        return str(err.get("message", "")), (reasons + " " + details + " " + str(err.get("status", ""))).strip()
+    if isinstance(err, str):
+        return str(data.get("error_description") or err), err
+    return "", ""
+
+
 def post_form(url, fields):
     body = parse.urlencode(fields).encode()
     req = request.Request(url, data=body, headers={"Content-Type": "application/x-www-form-urlencoded"})
@@ -368,13 +463,12 @@ def post_form(url, fields):
         with request.urlopen(req, timeout=TIMEOUT, context=ssl_context()) as r:
             return json.loads(r.read())
     except error.HTTPError as e:
-        try:
-            detail = json.loads(e.read()).get("error_description") or ""
-        except ValueError:
-            detail = ""
+        msg, reason = error_text(e.read())
         e.close()
-        raise SetupError(f"Google refused the login ({e.code}{': ' + detail if detail else ''}). Run setup again.")
-    except (error.URLError, OSError) as e:
+        if "invalid_grant" in reason or "invalid_grant" in msg:
+            raise SetupError("Your Google login has expired or was removed. Run setup again.")
+        raise SetupError(f"Google refused the login ({e.code}{': ' + msg if msg else ''}). Run setup again.")
+    except (error.URLError, OSError, ValueError) as e:
         raise SetupError(f"Could not reach Google to log in ({getattr(e, 'reason', e)}).")
 
 
@@ -411,9 +505,9 @@ def setup(client_path, open_browser=True):
     print("Opening Google sign-in in your browser. If it does not open, visit:\n" + url + "\n")
     if open_browser:
         webbrowser.open(url)
-    srv.timeout = 300
     deadline = time.time() + 300
     while "code" not in got and "error" not in got and time.time() < deadline:
+        srv.timeout = max(1, deadline - time.time())
         srv.handle_request()
     srv.server_close()
     if "code" not in got:
@@ -429,6 +523,31 @@ def setup(client_path, open_browser=True):
     print("Saved. The login is stored in", TOKEN_FILE, "(readable only by you).")
 
 
+class GoogleError(Exception):
+    def __init__(self, code, msg, reason=""):
+        super().__init__(msg)
+        self.code, self.msg, self.reason = code, msg, reason
+
+    def plain(self):
+        text = (self.msg + " " + self.reason).lower()
+        if "has not been used" in text or "is disabled" in text or "accessnotconfigured" in text or "service_disabled" in text:
+            return "The Search Console API is not switched on in your Google Cloud project (README step 2: APIs & Services > Library > Google Search Console API > Enable)"
+        if "insufficient" in text and "scope" in text:
+            return "Your Google login was given without Search Console access. Run setup again and allow access"
+        if self.code == 401:
+            return "Your Google login has expired or was removed. Run setup again"
+        if self.code == 403:
+            return "Google refused: " + (self.msg or "your account lacks permission for this property") + \
+                   " (submitting needs Owner, and sometimes works with Full, access in Search Console)"
+        if self.code == 404:
+            return "Google does not know this property or sitemap under your account"
+        if self.code == 429:
+            return "Google is limiting requests right now; try again in a few minutes"
+        if self.code >= 500:
+            return "Google had a temporary problem; try again later"
+        return f"Google error {self.code}: {self.msg[:120]}" if self.code else self.msg
+
+
 class Google:
     """Minimal Search Console API client (sites and sitemaps)."""
 
@@ -436,7 +555,8 @@ class Google:
         try:
             with open(TOKEN_FILE) as f:
                 self.tok = json.load(f)
-        except (OSError, ValueError):
+            self.tok["refresh_token"]
+        except (OSError, ValueError, KeyError, TypeError):
             raise SetupError("Not signed in to Google yet. Run: python3 sitemap_submitter.py setup CLIENT.json")
 
     def token(self):
@@ -449,75 +569,62 @@ class Google:
         save_private(TOKEN_FILE, self.tok)
         return self.tok["access_token"]
 
-    def call(self, method, path, query=None):
-        url = API + path + ("?" + parse.urlencode(query) if query else "")
-        req = request.Request(url, method=method, headers={"Authorization": "Bearer " + self.token()},
-                              data=b"" if method == "PUT" else None)
-        try:
-            with request.urlopen(req, timeout=TIMEOUT, context=ssl_context()) as r:
-                raw = r.read()
-                return json.loads(raw) if raw.strip() else {}
-        except error.HTTPError as e:
+    def call(self, method, path):
+        """One API call; waits and retries on rate limits and Google server errors."""
+        for attempt in range(3):
             try:
-                msg = json.loads(e.read()).get("error", {}).get("message", "")
-            except ValueError:
-                msg = ""
-            e.close()
-            raise GoogleError(e.code, msg)
-        except (error.URLError, OSError) as e:
-            raise GoogleError(0, f"could not reach Google ({getattr(e, 'reason', e)})")
+                req = request.Request(API + path, method=method, headers={"Authorization": "Bearer " + self.token()},
+                                      data=b"" if method == "PUT" else None)
+                with request.urlopen(req, timeout=TIMEOUT, context=ssl_context()) as r:
+                    raw = r.read()
+                    return json.loads(raw) if raw.strip() else {}
+            except error.HTTPError as e:
+                msg, reason = error_text(e.read())
+                e.close()
+                if e.code == 401 and attempt == 0:
+                    self.tok["expires_at"] = 0               # the access token went stale: refresh once
+                    continue
+                if (e.code == 429 or e.code >= 500) and attempt < 2:
+                    time.sleep(RETRY_WAIT * (5 if attempt else 2))
+                    continue
+                raise GoogleError(e.code, msg, reason)
+            except (error.URLError, OSError, ValueError) as e:
+                if attempt < 2:
+                    time.sleep(RETRY_WAIT)
+                    continue
+                raise GoogleError(0, f"could not reach Google ({getattr(e, 'reason', e)})")
+        raise GoogleError(0, "Google did not answer")
 
     def sites(self):
-        return self.call("GET", "/sites").get("siteEntry", [])
+        return self.call("GET", "/sites").get("siteEntry", []) or []
 
     def sitemaps(self, prop):
-        return self.call("GET", f"/sites/{parse.quote(prop, safe='')}/sitemaps").get("sitemap", [])
+        return self.call("GET", f"/sites/{parse.quote(prop, safe='')}/sitemaps").get("sitemap", []) or []
 
     def submit(self, prop, sitemap_url):
         self.call("PUT", f"/sites/{parse.quote(prop, safe='')}/sitemaps/{parse.quote(sitemap_url, safe='')}")
 
 
-class GoogleError(Exception):
-    def __init__(self, code, msg):
-        super().__init__(msg)
-        self.code, self.msg = code, msg
-
-    def plain(self):
-        if self.code == 403:
-            return "Google refused: your account does not have enough access to this property (Owner or Full user is needed to submit)"
-        if self.code == 404:
-            return "Google does not know this property under your account"
-        if self.code == 429:
-            return "Google's daily limit was reached; try again tomorrow"
-        return f"Google error {self.code}: {self.msg[:120]}" if self.code else self.msg
-
-
 PERM_RANK = {"siteOwner": 3, "siteFullUser": 2, "siteRestrictedUser": 1, "siteUnverifiedUser": 0}
-
-
-def pick_property(entries, root, domain):
-    """Choose the Search Console property that covers this site, preferring domain properties and higher access."""
-    host = parse.urlsplit(root).hostname
-    best = None
-    for e in entries:
-        p = e.get("siteUrl", "")
-        covers = (p == f"sc-domain:{domain}" or (p.startswith("sc-domain:") and domain.endswith("." + p[10:]))
-                  or p.rstrip("/").lower() in (root.lower(), f"https://{domain}", f"http://{domain}",
-                                               f"https://www.{domain}", f"http://www.{domain}", f"http://{host}"))
-        if not covers:
-            continue
-        score = (PERM_RANK.get(e.get("permissionLevel"), 0), p.startswith("sc-domain:"))
-        if best is None or score > best[0]:
-            best = (score, e)
-    return best[1] if best else None
+CAN_SUBMIT = ("siteOwner", "siteFullUser")
 
 
 def property_covers(prop, url):
     if prop.startswith("sc-domain:"):
-        h = (parse.urlsplit(url).hostname or "").lower()
-        d = prop[10:]
-        return h == d or h.endswith("." + d)
-    return url.lower().startswith(prop.lower().rstrip("/") + "/") or url.lower() == prop.lower().rstrip("/")
+        return same_site(parse.urlsplit(url).hostname, prop[10:].lower())
+    p = prop.lower().rstrip("/")
+    return url.lower() == p or url.lower().startswith(p + "/")
+
+
+def property_for(entries, url):
+    """The Search Console property that covers this address, preferring higher access, then domain properties."""
+    best = None
+    for e in entries:
+        if property_covers(e.get("siteUrl", ""), url):
+            score = (PERM_RANK.get(e.get("permissionLevel"), 0), e.get("siteUrl", "").startswith("sc-domain:"))
+            if best is None or score > best[0]:
+                best = (score, e)
+    return best[1] if best else None
 
 
 # --------------------------------------------------------------------------- state and the run
@@ -531,23 +638,100 @@ def load_state():
 
 
 def read_sites(path, only=None):
-    if only:
-        return [only]
-    try:
-        with open(path, encoding="utf-8-sig") as f:
-            lines = f.read().splitlines()
-    except OSError:
-        raise SetupError(f"No site list at {path}. Create it with one website per line.")
+    raw = [only] if only else None
+    if raw is None:
+        try:
+            with open(path, encoding="utf-8-sig") as f:
+                lines = f.read().splitlines()
+        except OSError:
+            raise SetupError(f"No site list at {path}. Create it with one website per line.")
+        raw = []
+        for ln in lines:
+            ln = re.sub(r"(^|\s)#.*$", "", ln).strip()
+            raw += [x for x in re.split(r"[,\s]+", ln) if x]
     sites, seen = [], set()
-    for ln in lines:
-        ln = re.sub(r"(^|\s)#.*$", "", ln).strip()
-        for item in re.split(r"[,\s]+", ln):
-            if item and item.lower() not in seen:
-                seen.add(item.lower())
-                sites.append(item)
+    for item in raw:
+        try:
+            key = site_root(item)[1]
+        except SetupError:
+            key = item.lower()
+        if key not in seen:                               # example.com, www.example.com, https://example.com/ are one site
+            seen.add(key)
+            sites.append(item)
     if not sites:
         raise SetupError(f"{path} has no websites in it.")
     return sites
+
+
+def check_with_google(rep, google, props, state, force, dry_run):
+    g = {"property": None, "permission": None, "submitted": [], "would_submit": [], "skipped": [], "status": [], "errors": []}
+    rep["google"] = g
+    top = [s for s in rep["sitemaps"] if not s.get("is_child")]
+    if not top:
+        return
+    used = {}
+    for s in top:
+        target = s["final_url"] if s["redirect"] and not s["problems"] else s["url"]
+        e = property_for(props, target)
+        if not e:
+            g["errors"].append(f"no Search Console property under your Google account covers {target}")
+            continue
+        prop, perm = e["siteUrl"], e.get("permissionLevel")
+        g["property"], g["permission"] = g["property"] or prop, g["permission"] or perm
+        if prop not in used:
+            try:
+                used[prop] = {k.get("path"): k for k in google.sitemaps(prop)}
+            except GoogleError as err:
+                g["errors"].append(err.plain())
+                used[prop] = None
+        known = used[prop]
+        if known is None:
+            continue
+        key = f"{prop}|{target}"
+        if s["problems"]:
+            g["skipped"].append({"sitemap": target, "why": "not submitted because it has problems"})
+            continue
+        fp = fingerprint(s)
+        if force:
+            reason = "forced"
+        elif target not in known:
+            reason = "new to Google"
+        elif state.get(key, {}).get("fingerprint") != fp:
+            reason = "pages changed since the last submission" if key in state else "first run of this tool"
+        else:
+            g["skipped"].append({"sitemap": target, "why": "unchanged"})
+            continue
+        if perm not in CAN_SUBMIT:
+            g["errors"].append(f"{target}: your access to {prop} is '{(perm or 'unknown').replace('site', '')}', which cannot submit sitemaps")
+            continue
+        if dry_run:
+            g["would_submit"].append({"sitemap": target, "why": reason})
+            continue
+        try:
+            google.submit(prop, target)
+            g["submitted"].append({"sitemap": target, "why": reason})
+            state[key] = {"fingerprint": fp, "submitted": time.strftime("%Y-%m-%d %H:%M"), "pages": s["urls"]}
+        except GoogleError as err:
+            g["errors"].append(f"{target}: {err.plain()}")
+    for prop, known in used.items():
+        if known is None:
+            continue
+        try:
+            listed = google.sitemaps(prop) if g["submitted"] else list(known.values())
+        except GoogleError:
+            listed = list(known.values())
+        for k in listed:
+            if not same_site(parse.urlsplit(k.get("path", "")).hostname, rep["domain"]):
+                continue
+            contents = k.get("contents") or [{}]
+            errs, warns = int(k.get("errors") or 0), int(k.get("warnings") or 0)
+            g["status"].append({
+                "sitemap": k.get("path"), "last_submitted": (k.get("lastSubmitted") or "")[:16].replace("T", " "),
+                "last_read_by_google": (k.get("lastDownloaded") or "")[:16].replace("T", " "),
+                "pending": bool(k.get("isPending")), "errors": errs, "warnings": warns,
+                "pages_submitted": sum(int(c.get("submitted") or 0) for c in contents)})
+            if errs:
+                rep["problems"].append(f"Google reports {errs} error(s) in {k.get('path')}; open Search Console > Sitemaps")
 
 
 def run(sites, use_google=True, force=False, dry_run=False):
@@ -561,84 +745,53 @@ def run(sites, use_google=True, force=False, dry_run=False):
         try:
             return discover(site)
         except SetupError as e:
-            return {"site": site, "root": "", "domain": "", "sitemaps": [], "problems": [str(e)], "warnings": [],
-                    "robots_lists_sitemap": False, "google": None, "pages": 0}
+            msg = str(e)
+        except Exception as e:                            # one bad site must never stop the others
+            msg = f"the check stopped unexpectedly ({e.__class__.__name__}: {str(e)[:80]})"
+        return {"site": site, "root": "", "domain": "", "sitemaps": [], "problems": [msg], "warnings": [],
+                "robots_lists_sitemap": False, "google": None, "pages": 0}
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         reports = list(pool.map(one, sites))
-
-    for rep in reports:
-        if not google or not rep["root"]:
-            continue
-        g = {"property": None, "permission": None, "submitted": [], "skipped": [], "status": [], "errors": []}
-        rep["google"] = g
-        e = pick_property(props, rep["root"], rep["domain"])
-        if not e:
-            g["errors"].append("no Search Console property for this site under your Google account")
-            continue
-        g["property"], g["permission"] = e["siteUrl"], e.get("permissionLevel")
-        try:
-            known = {s.get("path"): s for s in google.sitemaps(e["siteUrl"])}
-        except GoogleError as err:
-            g["errors"].append(err.plain())
-            continue
-        for s in rep["sitemaps"]:
-            key = f"{e['siteUrl']}|{s['url']}"
-            fp = fingerprint(s) if not s["problems"] else None
-            reason = None
-            if s["problems"]:
-                g["skipped"].append({"sitemap": s["url"], "why": "not submitted because it has problems"})
-            elif not property_covers(e["siteUrl"], s["url"]):
-                g["skipped"].append({"sitemap": s["url"], "why": f"outside the property {e['siteUrl']}"})
-            elif force:
-                reason = "forced"
-            elif s["url"] not in known:
-                reason = "new to Google"
-            elif state.get(key, {}).get("fingerprint") != fp:
-                reason = "pages changed since the last submission" if key in state else "first run of this tool"
-            else:
-                g["skipped"].append({"sitemap": s["url"], "why": "unchanged"})
-            if reason:
-                if dry_run:
-                    g["submitted"].append({"sitemap": s["url"], "why": reason + " (dry run: not sent)"})
-                elif g["permission"] in ("siteRestrictedUser", "siteUnverifiedUser"):
-                    g["errors"].append(f"{s['url']}: your access is '{g['permission']}', which cannot submit sitemaps")
-                else:
-                    try:
-                        google.submit(e["siteUrl"], s["url"])
-                        g["submitted"].append({"sitemap": s["url"], "why": reason})
-                        state[key] = {"fingerprint": fp, "submitted": time.strftime("%Y-%m-%d %H:%M"), "pages": s["urls"]}
-                    except GoogleError as err:
-                        g["errors"].append(f"{s['url']}: {err.plain()}")
-        try:
-            listed = google.sitemaps(e["siteUrl"])
-        except GoogleError:
-            listed = list(known.values())
-        for k in listed:
-            contents = k.get("contents") or [{}]
-            g["status"].append({
-                "sitemap": k.get("path"), "last_submitted": (k.get("lastSubmitted") or "")[:16].replace("T", " "),
-                "last_read_by_google": (k.get("lastDownloaded") or "")[:16].replace("T", " "),
-                "pending": bool(k.get("isPending")), "errors": int(k.get("errors") or 0),
-                "warnings": int(k.get("warnings") or 0),
-                "pages_submitted": sum(int(c.get("submitted") or 0) for c in contents)})
-            if int(k.get("errors") or 0):
-                rep["problems"].append(f"Google reports {k.get('errors')} error(s) in {k.get('path')}; open Search Console > Sitemaps")
-    if google and not dry_run:
-        save_private(STATE_FILE, state)
+    try:
+        for rep in reports:
+            if google and rep["root"]:
+                try:
+                    check_with_google(rep, google, props, state, force, dry_run)
+                except SetupError as e:                  # e.g. the login could not be refreshed mid-run
+                    rep.setdefault("google", None)
+                    rep["google"] = rep["google"] or {"property": None, "permission": None, "submitted": [],
+                                                      "would_submit": [], "skipped": [], "status": [], "errors": []}
+                    rep["google"]["errors"].append(str(e))
+                    for later in reports[reports.index(rep) + 1:]:
+                        if later["root"]:
+                            later["google"] = {"property": None, "permission": None, "submitted": [], "would_submit": [],
+                                               "skipped": [], "status": [], "errors": ["not checked: " + str(e)]}
+                    break
+    finally:
+        if google and not dry_run:
+            save_private(STATE_FILE, state)               # always record what was already submitted
     return reports
 
 
-def report_text(reports):
-    lines = [f"SITEMAP CHECK - {time.strftime('%d %b %Y, %H:%M')}", ""]
-    bad = [r for r in reports if r["problems"] or (r["google"] and r["google"]["errors"])]
+def has_problem(r):
+    return bool(r["problems"] or (r["google"] and r["google"]["errors"]))
+
+
+def report_text(reports, dry_run=False):
+    lines = [f"SITEMAP CHECK - {time.strftime('%d %b %Y, %H:%M')}" + (" (dry run: nothing sent to Google)" if dry_run else ""), ""]
+    bad = [r for r in reports if has_problem(r)]
     sent = sum(len(r["google"]["submitted"]) for r in reports if r["google"])
-    lines.append(f"Sites: {len(reports)}    With problems: {len(bad)}    Sitemaps submitted to Google: {sent}")
+    would = sum(len(r["google"]["would_submit"]) for r in reports if r["google"])
+    lines.append(f"Sites: {len(reports)}    With problems: {len(bad)}    Submitted to Google: {sent}"
+                 + (f"    Would submit: {would}" if dry_run else ""))
     lines.append("")
-    for r in sorted(reports, key=lambda r: (not (r["problems"] or (r["google"] or {}).get("errors")), r["site"])):
-        pages = r.get("pages", 0)
-        mark = "PROBLEM" if r["problems"] or (r["google"] and r["google"]["errors"]) else ("note" if r["warnings"] else "ok")
-        lines.append(f"[{mark}] {r['site']}: {len(r['sitemaps'])} sitemap(s), {pages} unique pages")
+    for r in sorted(reports, key=lambda r: (not has_problem(r), r["site"])):
+        top = [s for s in r["sitemaps"] if not s.get("is_child")]
+        kids = sum(len(s["children"]) for s in top)
+        mark = "PROBLEM" if has_problem(r) else ("note" if r["warnings"] else "ok")
+        lines.append(f"[{mark}] {r['site']}: {len(top)} sitemap(s)" + (f" ({kids} inside)" if kids else "")
+                     + f", {r.get('pages', 0)} unique pages")
         for p in r["problems"]:
             lines.append(f"    problem: {p}")
         for w in r["warnings"]:
@@ -649,6 +802,11 @@ def report_text(reports):
                 lines.append(f"    Google property: {g['property']} ({(g['permission'] or '').replace('site', '')})")
             for s in g["submitted"]:
                 lines.append(f"    submitted: {s['sitemap']} ({s['why']})")
+            for s in g["would_submit"]:
+                lines.append(f"    would submit: {s['sitemap']} ({s['why']})")
+            for s in g["skipped"]:
+                if s["why"] != "unchanged":
+                    lines.append(f"    not submitted: {s['sitemap']} ({s['why']})")
             for e in g["errors"]:
                 lines.append(f"    Google problem: {e}")
             for st in g["status"]:
@@ -661,8 +819,9 @@ def report_text(reports):
 def save_report(reports, text):
     os.makedirs(REPORTS, exist_ok=True)
     stamp = time.strftime("%Y-%m-%d-%H%M%S")
-    slim = [{k: v for k, v in r.items() if k != "sitemaps"} | {"sitemaps": [
-        {k: v for k, v in s.items() if k not in ("url_list", "children")} for s in r["sitemaps"]]} for r in reports]
+    drop = ("url_list", "children", "lastmods")
+    slim = [{**{k: v for k, v in r.items() if k != "sitemaps"},
+             "sitemaps": [{k: v for k, v in s.items() if k not in drop} for s in r["sitemaps"]]} for r in reports]
     with open(os.path.join(REPORTS, f"sitemaps-{stamp}.json"), "w") as f:
         json.dump(slim, f, indent=1)
     path = os.path.join(REPORTS, f"sitemaps-{stamp}.txt")
@@ -715,14 +874,13 @@ def main(argv):
             raise SetupError(f"Unknown command '{cmd}'. Use check, setup, sites or run.")
         reports = run(read_sites(opts["sites"], opts["site"]), use_google=(cmd == "run"),
                       force=opts["force"], dry_run=opts["dry-run"])
-        text = report_text(reports)
+        text = report_text(reports, dry_run=opts["dry-run"])
         path, slim = save_report(reports, text)
         if opts["json"]:
             print(json.dumps(slim, indent=1))
         else:
             print(text + f"\n\nSaved: {path}")
-        problems = any(r["problems"] or (r["google"] and r["google"]["errors"]) for r in reports)
-        return 1 if problems else 0
+        return 1 if any(has_problem(r) for r in reports) else 0
     except SetupError as e:
         print(str(e), file=sys.stderr)
         return 2
