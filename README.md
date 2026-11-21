@@ -18,6 +18,15 @@ Submitting the same sitemap again does not make Google crawl faster; Google re-r
 - Notes when robots.txt doesn't list the sitemap
 - With Google connected: which Search Console property covers the site and your access level, what Google reports (last read, pages, errors, warnings), and submits new or changed sitemaps
 
+## What each run tells you
+
+- **Pages added and removed** on each client's site since the last run, with examples
+- **Whether new pages are in Google**: up to 10 new pages per site are checked with Google's URL Inspection tool, which says "Submitted and indexed" or why not (for example "Discovered - currently not indexed"). Google allows 2,000 checks a day per property; change the number with `--inspect N`, or `--inspect 0` to turn it off
+- **A desktop alert** when a site has problems, new pages aren't in Google, or your Google sign-in is about to expire
+- A warning when the Google sign-in is 6 days old (apps in "Testing" are signed out after 7)
+
+If a sitemap can't be read on a run, its page list is left as it was, so a temporary failure is never reported as removed pages.
+
 ## Commands
 
 | What | Command |
@@ -29,6 +38,8 @@ Submitting the same sitemap again does not make Google crawl faster; Google re-r
 | Preview what would be submitted | `python3 sitemap_submitter.py run --dry-run` |
 | Check and submit | `python3 sitemap_submitter.py run` |
 | Submit even if unchanged | `python3 sitemap_submitter.py run --force` |
+| Take a dead sitemap off Search Console's list | `python3 sitemap_submitter.py remove PROPERTY SITEMAP_URL` |
+| Run every day at 09:45 automatically | `./install_schedule.sh` (remove with `./install_schedule.sh remove`) |
 
 Add `--json` for machine-readable output (for n8n or other tools). Exit codes: 0 all fine, 1 problems found, 2 setup or input error. Reports are saved in `data/reports/`.
 
@@ -54,4 +65,4 @@ The login is saved in `data/google-token.json`, readable only by your Mac user a
 
 ## Tests
 
-`python3 -m unittest discover -s tests`: 38 tests using fake websites and a fake Search Console, so nothing real is contacted.
+`python3 -m unittest discover -s tests`: 48 tests using fake websites and a fake Search Console, so nothing real is contacted.

@@ -15,6 +15,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TMP = tempfile.mkdtemp(prefix="sitemap-test-")
 os.environ["SITEMAP_DATA"] = TMP
 os.environ["SITEMAP_RETRY_WAIT"] = "0"
+os.environ["SITEMAP_NO_NOTIFY"] = "1"
 sys.path.insert(0, ROOT)
 
 
@@ -171,7 +172,7 @@ class GoogleFlow(unittest.TestCase):
     """Fake Search Console: records submissions and serves the sitemap list."""
 
     def setUp(self):
-        self.submitted, self.listed, self.perm, self.removed = [], {}, "siteOwner", []
+        self.submitted, self.listed, self.perm, self.removed, self.inspected = [], {}, "siteOwner", [], []
         test = self
 
         def api(req):
@@ -182,6 +183,13 @@ class GoogleFlow(unittest.TestCase):
                 return 401, {}, json.dumps({"error": {"message": "no token"}})
             if path == "/sites":
                 return 200, {"Content-Type": "application/json"}, json.dumps({"siteEntry": [{"siteUrl": test.prop, "permissionLevel": test.perm}]})
+            if path == "/inspect" and req.command == "POST":
+                body = json.loads(req.rfile.read(int(req.headers.get("Content-Length", 0))))
+                test.inspected.append(body["inspectionUrl"])
+                verdict = "PASS" if body["inspectionUrl"].endswith("p0") else "NEUTRAL"
+                return 200, {"Content-Type": "application/json"}, json.dumps({"inspectionResult": {"indexStatusResult": {
+                    "verdict": verdict, "coverageState": "Submitted and indexed" if verdict == "PASS" else "Discovered - currently not indexed",
+                    "lastCrawlTime": "2026-11-20T10:00:00Z"}}})
             if path.endswith("/sitemaps") and req.command == "GET":
                 return 200, {"Content-Type": "application/json"}, json.dumps({"sitemap": list(test.listed.values())})
             if "/sitemaps/" in path and req.command == "DELETE":
@@ -200,7 +208,9 @@ class GoogleFlow(unittest.TestCase):
             return 404, {}, "{}"
 
         self.api = serve(api)
-        S.API, S.TOKEN_URL = self.api, self.api + "/token"
+        S.API, S.TOKEN_URL, S.INSPECT_API = self.api, self.api + "/token", self.api + "/inspect"
+        import shutil
+        shutil.rmtree(S.URLS_DIR, ignore_errors=True)
         S.save_private(S.TOKEN_FILE, {"client_id": "c", "client_secret": "s", "refresh_token": "r"})
         if os.path.exists(S.STATE_FILE):
             os.remove(S.STATE_FILE)
@@ -239,6 +249,49 @@ class GoogleFlow(unittest.TestCase):
         self.assertEqual(S.main(["remove", self.prop, self.base + "/never-listed.xml"]), 2)
         self.assertEqual(S.main(["remove", self.prop]), 2)
 
+    def test_new_and_removed_pages_and_index_check(self):
+        r = S.run([self.base])[0]
+        self.assertTrue(r["changes"]["first_run"])
+        self.assertEqual(self.inspected, [])
+        self.pages["n"] = 5                                   # p3 and p4 are new
+        r = S.run([self.base])[0]
+        self.assertEqual((r["changes"]["new_count"], r["changes"]["removed_count"]), (2, 0))
+        self.assertEqual(sorted(self.inspected), [self.base + "/p3", self.base + "/p4"])
+        self.assertTrue(any("not in Google yet" in w for w in r["warnings"]))
+        text = S.report_text([r])
+        self.assertIn("2 new, 0 removed", text)
+        self.assertIn("Discovered - currently not indexed", text)
+        self.pages["n"] = 2
+        r = S.run([self.base], inspect_limit=0)[0]
+        self.assertEqual(r["changes"]["removed_count"], 3)
+        self.assertEqual(len(self.inspected), 2)              # inspect_limit=0 checks nothing
+
+    def test_failed_sitemap_is_not_reported_as_removed_pages(self):
+        S.run([self.base])
+        broken = {"n": 0}
+        self.pages["n"] = 3
+        orig = S.read_sitemap
+        def failing(url, depth=0, seen=None):
+            rep = orig(url, depth, seen)
+            rep["problems"].append("could not be loaded: HTTP 503")
+            rep["url_list"] = []
+            return rep
+        S.read_sitemap = failing
+        try:
+            r = S.run([self.base])[0]
+        finally:
+            S.read_sitemap = orig
+        self.assertIsNone(r["changes"])
+        self.assertEqual(len(S.load_pages(r["domain"])), 3)   # last good list kept
+
+    def test_old_sign_in_warns(self):
+        tok = json.load(open(S.TOKEN_FILE))
+        tok["signed_in"] = time.time() - 6.5 * 86400
+        S.save_private(S.TOKEN_FILE, tok)
+        S.run([self.base])
+        self.assertTrue(any("signed out after 7 days" in n for n in S.RUN_NOTES))
+        self.assertIn("NOTE:", S.report_text([]))
+
     def test_dry_run_sends_nothing(self):
         r = S.run([self.base], dry_run=True)[0]
         self.assertEqual(self.submitted, [])
@@ -273,6 +326,7 @@ class GoogleFlow(unittest.TestCase):
         self.assertEqual(S.main(["bogus"]), 2)
         self.assertEqual(S.main(["run", "--site"]), 2)
         self.assertEqual(S.main(["run", "--unknown"]), 2)
+        self.assertEqual(S.main(["run", "--inspect", "lots"]), 2)
         self.assertTrue(any(n.endswith(".txt") for n in os.listdir(S.REPORTS)))
 
 

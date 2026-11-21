@@ -7,7 +7,8 @@ through the official Search Console API. Python standard library only.
   python3 sitemap_submitter.py sites                 Search Console properties you can access
   python3 sitemap_submitter.py run [--force] [--dry-run]   check, read Google's status, submit what changed
   python3 sitemap_submitter.py remove PROPERTY SITEMAP_URL  take a dead sitemap off Search Console's list
-Common options: --site example.com (one site only), --sites FILE, --json
+Common options: --site example.com (one site only), --sites FILE, --json,
+  --inspect N (new pages per site checked in Google's index; default 10, 0 = off)
 Exit codes: 0 all fine, 1 problems found, 2 setup or input error.
 """
 import base64
@@ -31,7 +32,7 @@ import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from urllib import error, parse, request
 
-VERSION = "1.1"
+VERSION = "1.2"
 BASE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.environ.get("SITEMAP_DATA") or os.path.join(BASE, "data")
 SITES_FILE = os.path.join(BASE, "sites.txt")
@@ -39,6 +40,11 @@ TOKEN_FILE = os.path.join(DATA, "google-token.json")
 STATE_FILE = os.path.join(DATA, "state.json")
 REPORTS = os.path.join(DATA, "reports")
 API = os.environ.get("SEARCH_CONSOLE_API", "https://www.googleapis.com/webmasters/v3")
+INSPECT_API = os.environ.get("URL_INSPECTION_API", "https://searchconsole.googleapis.com/v1/urlInspection/index:inspect")
+URLS_DIR = os.path.join(DATA, "pages")
+INSPECT_DEFAULT = 10                    # new pages checked in Google per site per run (Google allows 2,000 a day per property)
+LOGIN_WARN_DAYS = 6                     # apps in "Testing" are signed out after 7 days
+RUN_NOTES = []
 TOKEN_URL = os.environ.get("GOOGLE_TOKEN_URL", "https://oauth2.googleapis.com/token")
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 SCOPE = "https://www.googleapis.com/auth/webmasters openid email"
@@ -527,7 +533,8 @@ def setup(client_path, open_browser=True):
         raise SetupError("Search Console access was not allowed on Google's screen. Run setup again and tick the Search Console box.")
     save_private(TOKEN_FILE, {"client_id": client["client_id"], "client_secret": client["client_secret"],
                               "refresh_token": tok["refresh_token"], "access_token": tok.get("access_token"),
-                              "expires_at": time.time() + int(tok.get("expires_in", 0)) - 60, "email": email})
+                              "expires_at": time.time() + int(tok.get("expires_in", 0)) - 60, "email": email,
+                              "signed_in": time.time()})
     print(f"Signed in as {email or 'an unknown account'}. The login is stored in {TOKEN_FILE} (readable only by you).")
 
 
@@ -586,12 +593,16 @@ class Google:
         save_private(TOKEN_FILE, self.tok)
         return self.tok["access_token"]
 
-    def call(self, method, path):
+    def call(self, method, path, body=None, url=None):
         """One API call; waits and retries on rate limits and Google server errors."""
         for attempt in range(3):
             try:
-                req = request.Request(API + path, method=method, headers={"Authorization": "Bearer " + self.token()},
-                                      data=b"" if method in ("PUT", "DELETE") else None)
+                headers = {"Authorization": "Bearer " + self.token()}
+                data = b"" if method in ("PUT", "DELETE") else None
+                if body is not None:
+                    headers["Content-Type"] = "application/json"
+                    data = json.dumps(body).encode()
+                req = request.Request(url or (API + path), method=method, headers=headers, data=data)
                 with request.urlopen(req, timeout=TIMEOUT, context=ssl_context()) as r:
                     raw = r.read()
                     return json.loads(raw) if raw.strip() else {}
@@ -621,6 +632,14 @@ class Google:
     def submit(self, prop, sitemap_url):
         self.call("PUT", f"/sites/{parse.quote(prop, safe='')}/sitemaps/{parse.quote(sitemap_url, safe='')}")
 
+    def inspect(self, prop, page_url):
+        """Ask Google's URL Inspection tool whether a page is in Google, and why not."""
+        res = self.call("POST", "", body={"inspectionUrl": page_url, "siteUrl": prop}, url=INSPECT_API)
+        r = (res.get("inspectionResult") or {}).get("indexStatusResult") or {}
+        return {"url": page_url, "verdict": r.get("verdict", "UNKNOWN"), "coverage": r.get("coverageState", ""),
+                "last_crawl": (r.get("lastCrawlTime") or "")[:10], "robots": r.get("robotsTxtState", ""),
+                "indexing": r.get("indexingState", ""), "fetch": r.get("pageFetchState", "")}
+
     def remove(self, prop, sitemap_url):
         """Remove a sitemap from Search Console's list (the file on the website is not touched)."""
         self.call("DELETE", f"/sites/{parse.quote(prop, safe='')}/sitemaps/{parse.quote(sitemap_url, safe='')}")
@@ -646,6 +665,63 @@ def property_for(entries, url):
             if best is None or score > best[0]:
                 best = (score, e)
     return best[1] if best else None
+
+
+# --------------------------------------------------------------------------- pages added or removed since last run
+def pages_file(domain):
+    return os.path.join(URLS_DIR, re.sub(r"[^a-z0-9.-]", "_", domain.lower()) + ".txt.gz")
+
+
+def load_pages(domain):
+    try:
+        with gzip.open(pages_file(domain), "rt", encoding="utf-8") as f:
+            return set(f.read().split("\n")) - {""}
+    except (OSError, EOFError):
+        return None
+
+
+def save_pages(domain, pages):
+    os.makedirs(URLS_DIR, exist_ok=True)
+    tmp = pages_file(domain) + ".tmp"
+    with gzip.open(tmp, "wt", encoding="utf-8") as f:
+        f.write("\n".join(sorted(pages)))
+    os.replace(tmp, pages_file(domain))
+
+
+def page_changes(rep, save=True):
+    """Compare this run's pages with the last run's. Skipped when a sitemap could not be read,
+    so a temporary failure is never reported as hundreds of removed pages."""
+    if not rep["root"] or rep["problems"] or not rep["sitemaps"]:
+        return None
+    now = {u for s in rep["sitemaps"] for u in s["url_list"]}
+    before = load_pages(rep["domain"])
+    if save:
+        save_pages(rep["domain"], now)
+    if before is None:
+        return {"first_run": True, "new": [], "new_count": 0, "removed": [], "removed_count": 0}
+    new, gone = sorted(now - before), sorted(before - now)
+    return {"first_run": False, "new": new[:200], "new_count": len(new), "removed": gone[:200], "removed_count": len(gone)}
+
+
+def inspect_new_pages(rep, google, props, limit):
+    """Check up to `limit` new pages in Google's URL Inspection tool."""
+    ch = rep.get("changes")
+    if not ch or not ch["new"] or limit <= 0:
+        return
+    found = []
+    for url in ch["new"][:limit]:
+        e = property_for(props, url)
+        if not e or e.get("permissionLevel") not in CAN_SUBMIT:
+            continue
+        try:
+            found.append(google.inspect(e["siteUrl"], url))
+        except GoogleError as err:
+            rep["warnings"].append(f"could not check new pages in Google: {err.plain()}")
+            break
+    rep["inspections"] = found
+    missing = [i for i in found if i["verdict"] != "PASS"]
+    if missing:
+        rep["warnings"].append(f"{len(missing)} of {len(found)} new pages checked are not in Google yet")
 
 
 # --------------------------------------------------------------------------- state and the run
@@ -766,9 +842,15 @@ def check_with_google(rep, google, props, state, force, dry_run):
                 rep["problems"].append(f"Google reports {errs} error(s) in {k.get('path')}; open Search Console > Sitemaps")
 
 
-def run(sites, use_google=True, force=False, dry_run=False):
+def run(sites, use_google=True, force=False, dry_run=False, inspect_limit=INSPECT_DEFAULT):
     state = load_state()
+    RUN_NOTES.clear()
     google = Google() if use_google else None
+    if google:
+        age = (time.time() - google.tok.get("signed_in", time.time())) / 86400
+        if age >= LOGIN_WARN_DAYS:
+            RUN_NOTES.append(f"Your Google sign-in is {age:.0f} days old; apps in 'Testing' are signed out after 7 days. "
+                             "Run setup again soon (or publish the app in Google Cloud).")
     props = google.sites() if google else []
     if google and not props:
         raise SetupError("Your Google account has no Search Console properties. Sign in with the account that has access to the client sites.")
@@ -785,11 +867,15 @@ def run(sites, use_google=True, force=False, dry_run=False):
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         reports = list(pool.map(one, sites))
+    for rep in reports:
+        rep["changes"] = page_changes(rep, save=not dry_run)
+        rep["inspections"] = []
     try:
         for rep in reports:
             if google and rep["root"]:
                 try:
                     check_with_google(rep, google, props, state, force, dry_run)
+                    inspect_new_pages(rep, google, props, inspect_limit)
                 except SetupError as e:                  # e.g. the login could not be refreshed mid-run
                     rep.setdefault("google", None)
                     rep["google"] = rep["google"] or {"property": None, "permission": None, "submitted": [],
@@ -817,6 +903,12 @@ def report_text(reports, dry_run=False):
     would = sum(len(r["google"]["would_submit"]) for r in reports if r["google"])
     lines.append(f"Sites: {len(reports)}    With problems: {len(bad)}    Submitted to Google: {sent}"
                  + (f"    Would submit: {would}" if dry_run else ""))
+    added = sum((r.get("changes") or {}).get("new_count", 0) for r in reports)
+    removed = sum((r.get("changes") or {}).get("removed_count", 0) for r in reports)
+    if any(r.get("changes") and not r["changes"]["first_run"] for r in reports):
+        lines.append(f"Pages added since last run: {added}    Pages removed: {removed}")
+    for n in RUN_NOTES:
+        lines.append("NOTE: " + n)
     lines.append("")
     for r in sorted(reports, key=lambda r: (not has_problem(r), r["site"])):
         top = [s for s in r["sitemaps"] if not s.get("is_child")]
@@ -828,6 +920,18 @@ def report_text(reports, dry_run=False):
             lines.append(f"    problem: {p}")
         for w in r["warnings"]:
             lines.append(f"    note: {w}")
+        ch = r.get("changes")
+        if ch and ch["first_run"]:
+            lines.append("    pages: list saved; new and removed pages will be shown from the next run")
+        elif ch and (ch["new_count"] or ch["removed_count"]):
+            lines.append(f"    pages: {ch['new_count']} new, {ch['removed_count']} removed since last run")
+            for u in ch["new"][:5]:
+                lines.append(f"      + {u}")
+            for u in ch["removed"][:5]:
+                lines.append(f"      - {u}")
+        for i in r.get("inspections") or []:
+            state_text = "in Google" if i["verdict"] == "PASS" else (i["coverage"] or i["verdict"].lower())
+            lines.append(f"    Google index: {i['url']} - {state_text}" + (f" (last crawled {i['last_crawl']})" if i["last_crawl"] else ""))
         g = r["google"]
         if g:
             if g["property"]:
@@ -862,19 +966,32 @@ def save_report(reports, text):
     return path, slim
 
 
+def notify(reports):
+    """A macOS notification when something needs attention (turn off with SITEMAP_NO_NOTIFY=1)."""
+    if sys.platform != "darwin" or os.environ.get("SITEMAP_NO_NOTIFY"):
+        return
+    bad = sum(1 for r in reports if has_problem(r))
+    missing = sum(1 for r in reports for i in (r.get("inspections") or []) if i["verdict"] != "PASS")
+    parts = ([f"{bad} site(s) with problems"] if bad else []) + ([f"{missing} new page(s) not in Google"] if missing else []) \
+        + (["Google sign-in expires soon"] if RUN_NOTES else [])
+    if parts:
+        msg = ", ".join(parts) + ". See the report in sitemap-submitter/data/reports."
+        subprocess.run(["osascript", "-e", f'display notification "{msg}" with title "Sitemap check"'], capture_output=True)
+
+
 def main(argv):
     if not argv or argv[0] in ("-h", "--help"):
         print(__doc__)
         return 0 if argv else 2
     cmd, rest = argv[0], argv[1:]
-    opts = {"site": None, "sites": SITES_FILE, "json": False, "force": False, "dry-run": False}
+    opts = {"site": None, "sites": SITES_FILE, "json": False, "force": False, "dry-run": False, "inspect": str(INSPECT_DEFAULT)}
     pos = []
     i = 0
     while i < len(rest):
         a = rest[i]
         if a in ("--json", "--force", "--dry-run"):
             opts[a[2:]] = True
-        elif a in ("--site", "--sites"):
+        elif a in ("--site", "--sites", "--inspect"):
             if i + 1 >= len(rest) or rest[i + 1].startswith("--"):
                 print(f"{a} needs a value.", file=sys.stderr)
                 return 2
@@ -920,14 +1037,17 @@ def main(argv):
             return 0
         if cmd not in ("check", "run"):
             raise SetupError(f"Unknown command '{cmd}'. Use check, setup, sites, run or remove.")
+        if not opts["inspect"].isdigit():
+            raise SetupError("--inspect needs a number (how many new pages per site to check in Google; 0 turns it off).")
         reports = run(read_sites(opts["sites"], opts["site"]), use_google=(cmd == "run"),
-                      force=opts["force"], dry_run=opts["dry-run"])
+                      force=opts["force"], dry_run=opts["dry-run"], inspect_limit=int(opts["inspect"]))
         text = report_text(reports, dry_run=opts["dry-run"])
         path, slim = save_report(reports, text)
         if opts["json"]:
             print(json.dumps(slim, indent=1))
         else:
             print(text + f"\n\nSaved: {path}")
+        notify(reports)
         return 1 if any(has_problem(r) for r in reports) else 0
     except SetupError as e:
         print(str(e), file=sys.stderr)
