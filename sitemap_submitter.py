@@ -26,6 +26,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import webbrowser
 import xml.etree.ElementTree as ET
@@ -52,6 +53,7 @@ UA = "Mozilla/5.0 (compatible; SitemapCheck/1.1)"
 SITEMAP_LIMIT = 52_428_800              # 50MB uncompressed (sitemaps.org)
 MAX_URLS = 50_000
 MAX_CHILDREN = 1000                     # child sitemaps read from one index
+CHILD_WORKERS = 2                       # files fetched at once from one site (small servers struggle with more)
 TIMEOUT = 25
 RETRY_WAIT = float(os.environ.get("SITEMAP_RETRY_WAIT", "3"))
 FAKE_LASTMOD_WINDOW = 15 * 60           # a lastmod this close to "now" is the request time, not a real edit
@@ -96,11 +98,25 @@ def ssl_context():
 
 def get(url, max_bytes=SITEMAP_LIMIT, deadline=60, retry=True):
     """GET a URL, retrying once after a server error or a dropped connection. Never raises."""
-    out = _get(url, max_bytes, deadline)
-    if retry and (out["status"] >= 500 or (out["error"] and not out["status"] and out["retryable"])):
+    out = _get_limited(url, max_bytes, deadline)
+    if retry and transient(out):
         time.sleep(RETRY_WAIT)
-        out = _get(url, max_bytes, deadline)
+        out = _get_limited(url, max_bytes, deadline)
     return out
+
+
+def transient(out):
+    return out["status"] >= 500 or out["status"] == 429 or bool(out["error"] and not out["status"] and out["retryable"])
+
+
+def _get_limited(url, max_bytes, deadline):
+    """_get with a hard overall time limit, so one slow server can never hold up the run."""
+    box = {}
+    t = threading.Thread(target=lambda: box.update(out=_get(url, max_bytes, deadline)), daemon=True)
+    t.start()
+    t.join(deadline + TIMEOUT + 5)
+    return box.get("out") or {"status": 0, "url": url, "body": b"", "type": "", "too_big": False, "retryable": True,
+                              "error": "the website took too long to respond"}
 
 
 def _get(url, max_bytes, deadline):
@@ -283,6 +299,7 @@ def read_sitemap(url, depth=0, seen=None):
     seen.add(url)
     r = get(url)
     rep["status"] = r["status"]
+    rep["busy"] = transient(r)
     if r["error"] and not r["body"]:
         rep["problems"].append(f"could not be loaded: {r['error']}")
         return rep
@@ -321,9 +338,23 @@ def read_sitemap(url, depth=0, seen=None):
                                    "Google requires them on the same site")
         if depth == 0:
             todo = [k for k in kids[:MAX_CHILDREN] if k not in seen and k not in foreign]
-            with ThreadPoolExecutor(max_workers=6) as pool:
+            # Gentle on small servers: at most 2 files from the same site at a time, then a slow, one-by-one
+            # second try for files that failed because the server was busy.
+            with ThreadPoolExecutor(max_workers=CHILD_WORKERS) as pool:
                 rep["children"] = list(pool.map(lambda u: read_sitemap(u, depth + 1, seen), todo))
+            for n, k in enumerate(rep["children"]):
+                if k["problems"] and k.get("busy"):
+                    time.sleep(RETRY_WAIT)
+                    rep["children"][n] = read_sitemap(k["url"], depth + 1, seen)
+            failed = [k for k in rep["children"] if k["problems"]]
+            if len(failed) > 3:
+                rep["problems"].append(f"{len(failed)} of {len(rep['children'])} child sitemaps could not be read "
+                                       f"(e.g. {failed[0]['url']}: {'; '.join(failed[0]['problems'])}). The server may be "
+                                       "slow or blocking repeated requests; if Google's report for this sitemap shows no errors, it is our connection")
             for k in rep["children"]:
+                if len(failed) > 3 and k["problems"]:
+                    rep["url_list"] += k["url_list"]
+                    continue
                 if k["kind"] == "index":
                     rep["warnings"].append(f"{k['url']} is an index inside an index; Google does not read nested indexes")
                 if k["problems"]:
@@ -865,7 +896,7 @@ def run(sites, use_google=True, force=False, dry_run=False, inspect_limit=INSPEC
         return {"site": site, "root": "", "domain": "", "sitemaps": [], "problems": [msg], "warnings": [],
                 "robots_lists_sitemap": False, "google": None, "pages": 0}
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=3) as pool:
         reports = list(pool.map(one, sites))
     for rep in reports:
         rep["changes"] = page_changes(rep, save=not dry_run)

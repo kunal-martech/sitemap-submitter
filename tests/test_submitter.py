@@ -439,6 +439,32 @@ class RobustnessFixes(unittest.TestCase):
         self.assertTrue(any("more than once" in w for w in r["warnings"]))
 
 
+class GentleFetching(unittest.TestCase):
+    def test_busy_children_are_retried_and_many_failures_summarised(self):
+        hits = {}
+
+        def child(b, name, fail_times):
+            def f(_b):
+                hits[name] = hits.get(name, 0) + 1
+                return (500, "busy") if hits[name] <= fail_times else (200, urlset(b + "/" + name, 2))
+            return f
+        routes = {"/robots.txt": lambda b: (200, f"Sitemap: {b}/i.xml\n")}
+        base = site(routes)
+        kids = [f"k{i}.xml" for i in range(6)]
+        routes["/i.xml"] = (200, '<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' +
+                            "".join(f"<sitemap><loc>{base}/{k}</loc></sitemap>" for k in kids) + "</sitemapindex>")
+        for k in kids:
+            routes["/" + k] = child(base, k, 2)          # fails twice (first try + its retry), then works
+        r = S.discover(base)
+        self.assertEqual(r["problems"], [])
+        self.assertEqual(r["pages"], 12)
+        for k in kids:
+            routes["/" + k] = child(base, k + "x", 99)   # never works
+        r = S.discover(base)
+        self.assertEqual(len(r["problems"]), 1)
+        self.assertIn("6 of 6 child sitemaps could not be read", r["problems"][0])
+
+
 class Setup(unittest.TestCase):
     def test_client_file_errors_are_plain(self):
         bad = os.path.join(TMP, "bad.json")
