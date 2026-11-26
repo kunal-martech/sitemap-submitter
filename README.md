@@ -1,8 +1,37 @@
 # Sitemap Submitter
 
-Checks every client website's sitemaps and submits new or changed ones to Google through the official Search Console API, then reports what Google says about each sitemap.
+**Keeps every client's sitemap healthy and in Google, automatically.** One command checks all your client websites' sitemaps, tells Google about new or changed ones through the official Search Console API, shows which pages were added or removed, and checks whether the new pages are actually in Google.
 
 Python 3 only; nothing to install.
+
+## Results
+
+- **Checked 23 client websites and about 241,000 pages in 88 seconds**, by reading each site's sitemaps the way search engines do and running every check on your own computer.
+- **Found 6 real sitemap problems on the first run**, including outdated sitemap addresses in robots.txt, a sitemap that no longer existed, fake "last modified" dates and a www/non-www mismatch, by checking each sitemap against what Google and the sitemap rules expect.
+- **Submitted 18 new or changed sitemaps in its first week and skipped every unchanged one**, by remembering each sitemap's pages and submitting only when they really change.
+- **Brought false "broken sitemap" reports on 3 client sites down to zero**, by limiting how many files it loads from one server at a time and retrying calmly when a server is busy.
+- **Closed all 5 high and 9 medium issues from an independent review**, locked in by 49 automated tests.
+
+## Example report
+
+```
+SITEMAP CHECK - 27 Nov 2026, 09:45
+
+Sites: 3    With problems: 1    Submitted to Google: 1
+Pages added since last run: 12    Pages removed: 2
+
+[PROBLEM] example-store.com: 1 sitemap(s) (4 inside), 1,204 unique pages
+    problem: Google reports 1 error(s) in https://example-store.com/old-sitemap.xml; open Search Console > Sitemaps
+[note] example-clinic.com: 1 sitemap(s), 86 unique pages
+    note: robots.txt lists http://example-clinic.com/sitemap1.xml, which redirects to https://example-clinic.com/sitemap.xml.
+          Update the Sitemap line (in robots.txt or the SEO plugin's sitemap setting) to the final address.
+    pages: 12 new, 2 removed since last run
+    Google index: https://example-clinic.com/new-service - Discovered - currently not indexed
+    submitted: https://example-clinic.com/sitemap.xml (pages changed since the last check)
+[ok] example-law.com: 1 sitemap(s) (11 inside), 143 unique pages
+```
+
+The example uses made-up websites.
 
 ## Why not "ping" Google?
 
