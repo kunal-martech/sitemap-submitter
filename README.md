@@ -7,7 +7,7 @@ Python 3 only; nothing to install.
 ## Results
 
 - **Checked 23 client websites and about 241,000 pages in 88 seconds**, by reading each site's sitemaps the way search engines do and running every check on your own computer.
-- **Found 6 real sitemap problems on the first run**, including outdated sitemap addresses in robots.txt, a sitemap that no longer existed, fake "last modified" dates and a www/non-www mismatch, by checking each sitemap against what Google and the sitemap rules expect.
+- **Found 6 real sitemap problems across client sites in its first week**, including outdated sitemap addresses in robots.txt, a sitemap that no longer existed, fake "last modified" dates and a www/non-www mismatch, by checking each sitemap against what Google and the sitemap rules expect.
 - **Submitted 18 new or changed sitemaps in its first week and skipped every unchanged one**, by remembering each sitemap's pages and submitting only when they really change.
 - **Brought false "broken sitemap" reports on 3 client sites down to zero**, by limiting how many files it loads from one server at a time and retrying calmly when a server is busy.
 - **Closed all 5 high and 9 medium issues from an independent review**, locked in by 49 automated tests.
