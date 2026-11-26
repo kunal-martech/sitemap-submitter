@@ -899,7 +899,7 @@ def run(sites, use_google=True, force=False, dry_run=False, inspect_limit=INSPEC
     with ThreadPoolExecutor(max_workers=3) as pool:
         reports = list(pool.map(one, sites))
     for rep in reports:
-        rep["changes"] = page_changes(rep, save=not dry_run)
+        rep["changes"] = page_changes(rep, save=bool(google) and not dry_run)   # only real Google runs move the baseline
         rep["inspections"] = []
     try:
         for rep in reports:
