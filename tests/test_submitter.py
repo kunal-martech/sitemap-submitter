@@ -102,9 +102,9 @@ class Parsing(unittest.TestCase):
                    {"siteUrl": "sc-domain:other.com", "permissionLevel": "siteOwner"}]
         self.assertEqual(S.property_for(entries, "https://www.example.com/sitemap.xml")["siteUrl"], "sc-domain:example.com")
         self.assertIsNone(S.property_for(entries, "https://nope.org/sitemap.xml"))
-        both = [{"siteUrl": "https://techinfinity.io/", "permissionLevel": "siteOwner"},
-                {"siteUrl": "https://www.techinfinity.io/", "permissionLevel": "siteFullUser"}]
-        self.assertEqual(S.property_for(both, "https://www.techinfinity.io/sitemap.xml")["siteUrl"], "https://www.techinfinity.io/")
+        both = [{"siteUrl": "https://example-agency.com/", "permissionLevel": "siteOwner"},
+                {"siteUrl": "https://www.example-agency.com/", "permissionLevel": "siteFullUser"}]
+        self.assertEqual(S.property_for(both, "https://www.example-agency.com/sitemap.xml")["siteUrl"], "https://www.example-agency.com/")
         self.assertTrue(S.property_covers("sc-domain:example.com", "https://blog.example.com/sitemap.xml"))
         self.assertFalse(S.property_covers("https://example.com/", "https://www.example.com/sitemap.xml"))
         self.assertFalse(S.property_covers("sc-domain:example.com", "https://notexample.com/s.xml"))
