@@ -10,7 +10,7 @@ Python 3 only; nothing to install.
 - **Found 6 real sitemap problems across client sites in its first week**, including outdated sitemap addresses in robots.txt, a sitemap that no longer existed, fake "last modified" dates and a www/non-www mismatch, by checking each sitemap against what Google and the sitemap rules expect.
 - **Submitted 18 new or changed sitemaps in its first week and skipped every unchanged one**, by remembering each sitemap's pages and submitting only when they really change.
 - **Brought false "broken sitemap" reports on 3 client sites down to zero**, by limiting how many files it loads from one server at a time and retrying calmly when a server is busy.
-- **Closed all 5 high and 9 medium issues from an independent review**, locked in by 49 automated tests.
+- **Closed all 5 high and 9 medium issues from an independent review**, locked in by 54 automated tests.
 
 ## Example report
 
@@ -24,7 +24,7 @@ Pages added since last run: 12    Pages removed: 2
     problem: Google reports 1 error(s) in https://example-store.com/old-sitemap.xml; open Search Console > Sitemaps
 [note] example-clinic.com: 1 sitemap(s), 86 unique pages
     note: robots.txt lists http://example-clinic.com/sitemap1.xml, which redirects to https://example-clinic.com/sitemap.xml.
-          Update the Sitemap line (in robots.txt or the SEO plugin's sitemap setting) to the final address.
+          Update the Sitemap line (in robots.txt or the website's sitemap plugin setting) to the final address.
     pages: 12 new, 2 removed since last run
     Google index: https://example-clinic.com/new-service - Discovered - currently not indexed
     submitted: https://example-clinic.com/sitemap.xml (pages changed since the last check)
@@ -43,7 +43,7 @@ Submitting the same sitemap again does not make Google crawl faster; Google re-r
 
 - Finds the sitemaps: the `Sitemap:` lines in robots.txt, or `/sitemap.xml`, `/sitemap_index.xml`, `/wp-sitemap.xml`
 - Loads each one (including sitemap indexes, their child sitemaps and `.gz` files) and reports problems: not loading, a web page instead of a sitemap, invalid XML, over 50,000 pages or 50MB, child sitemaps or pages on another website, duplicate addresses, fake last-modified dates
-- When a sitemap address redirects, it tells you which robots.txt or SEO-plugin line to update, and submits the final address
+- When a sitemap address redirects, it tells you which robots.txt or sitemap-plugin line to update, and submits the final address
 - Notes when robots.txt doesn't list the sitemap
 - With Google connected: which Search Console property covers the site and your access level, what Google reports (last read, pages, errors, warnings), and submits new or changed sitemaps
 
@@ -90,8 +90,12 @@ The login is saved in `data/google-token.json`, readable only by your Mac user a
 
 **Google Workspace accounts:** if you sign in with a company Google Workspace account, you can choose **Internal** in step 3 instead. Then there is no test-user list, no 7-day sign-out and no "unverified app" screen.
 
-**Where data is kept:** the login, run history and reports live in `data/` next to the tool (or wherever the `SITEMAP_DATA` setting points).
+**Where data is kept:** the login, run history and reports live in `data/` next to the tool (or wherever the `SITEMAP_DATA` setting points). The saved login file also stores the OAuth client id and secret; the file is private (0600) and gitignored.
 
 ## Tests
 
-`python3 -m unittest discover -s tests`: 48 tests using fake websites and a fake Search Console, so nothing real is contacted.
+`python3 -m unittest discover -s tests`: 54 tests using fake websites and a fake Search Console, so nothing real is contacted.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).

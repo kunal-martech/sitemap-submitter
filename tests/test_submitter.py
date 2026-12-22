@@ -488,6 +488,79 @@ class Setup(unittest.TestCase):
         finally:
             S.TOKEN_FILE = old
 
+    def test_save_private_fixes_stale_tmp_and_dir_modes(self):
+        d = os.path.join(TMP, "newdir")
+        path = os.path.join(d, "t.json")
+        os.makedirs(d)
+        with open(path + ".tmp", "w") as f:
+            f.write("stale")
+        os.chmod(path + ".tmp", 0o644)
+        S.save_private(path, {"a": 1})
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        d2 = os.path.join(TMP, "fresh", "sub")
+        S.save_private(os.path.join(d2, "t.json"), {"a": 1})
+        self.assertEqual(os.stat(d2).st_mode & 0o777, 0o700)
+
+    def test_damaged_gzip_is_reported(self):
+        good = gzip.compress(urlset("http://x", 50).encode())
+        with self.assertRaises(S.DamagedGzip):
+            S.gunzip(good[:len(good) // 2])
+        with self.assertRaises(S.DamagedGzip):
+            S.gunzip(b"\x1f\x8b" + b"garbage" * 5)
+        self.assertEqual(S.gunzip(b"plain"), (b"plain", False))
+        base = site({"/s.xml.gz": (200, good[:len(good) // 2])})
+        r = S.read_sitemap(base + "/s.xml.gz")
+        self.assertTrue(any("damaged gzip" in p for p in r["problems"]))
+        self.assertFalse(any("not a sitemap" in p for p in r["problems"]))
+
+    def test_ca_hint_when_no_certs(self):
+        import io
+        import contextlib
+        import ssl
+        old_ctx, old_make, old_plat = S._ctx, ssl.create_default_context, S.sys.platform
+
+        class Ctx:
+            def cert_store_stats(self):
+                return {"x509_ca": 0}
+
+            def load_verify_locations(self, *a):
+                pass
+        S._ctx, ssl.create_default_context, S.sys.platform = None, (lambda: Ctx()), "linux"
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                S.ssl_context()
+        finally:
+            S._ctx, ssl.create_default_context, S.sys.platform = old_ctx, old_make, old_plat
+        self.assertIn("no CA certificates", err.getvalue())
+
+
+class CommandLine(unittest.TestCase):
+    def run_main(self, args):
+        import io
+        import contextlib
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = S.main(args)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_help_anywhere_exits_zero(self):
+        for args in (["-h"], ["--help"], ["check", "--help"], ["check", "--site", "x", "-h"]):
+            code, out, _ = self.run_main(args)
+            self.assertEqual(code, 0, args)
+            self.assertIn("sitemap", out.lower())
+        self.assertEqual(self.run_main([])[0], 2)
+
+    def test_equals_form_options(self):
+        base = site({"/robots.txt": lambda b: (200, f"Sitemap: {b}/s.xml\n"), "/s.xml": lambda b: (200, urlset(b, 2))})
+        sites_file = os.path.join(TMP, "eq-sites.txt")
+        with open(sites_file, "w") as f:
+            f.write(base + "\n")
+        code, out, err = self.run_main(["check", f"--sites={sites_file}", f"--site={base}", "--inspect=0", "--json"])
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("pages", out)
+        self.assertEqual(self.run_main(["check", "--bogus=1"])[0], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

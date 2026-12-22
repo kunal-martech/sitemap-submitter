@@ -29,6 +29,7 @@ import sys
 import threading
 import time
 import webbrowser
+import zlib
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from urllib import error, parse, request
@@ -76,7 +77,7 @@ def ssl_context():
     if not ctx.cert_store_stats().get("x509_ca"):
         bundle = os.path.join(DATA, "cacert.pem")
         if not os.path.exists(bundle) and sys.platform == "darwin":
-            os.makedirs(DATA, exist_ok=True)
+            os.makedirs(DATA, mode=0o700, exist_ok=True)
             try:
                 pem = subprocess.run(["security", "find-certificate", "-a", "-p",
                                       "/System/Library/Keychains/SystemRootCertificates.keychain"],
@@ -92,6 +93,9 @@ def ssl_context():
                     ctx.load_verify_locations(path)
                 except (OSError, ssl.SSLError):
                     pass
+        if not ctx.cert_store_stats().get("x509_ca"):
+            print("Hint: no CA certificates could be loaded, so HTTPS sites may fail verification. "
+                  "Install your system's CA bundle or use a Python build that includes one.", file=sys.stderr)
     _ctx = ctx
     return ctx
 
@@ -141,8 +145,11 @@ def _get(url, max_bytes, deadline):
             if size > max_bytes:
                 out["too_big"] = True
             if r.headers.get("Content-Encoding", "").lower() == "gzip":
-                body, big = gunzip(body, max_bytes)
-                out["too_big"] = out["too_big"] or big
+                try:
+                    body, big = gunzip(body, max_bytes)
+                    out["too_big"] = out["too_big"] or big
+                except DamagedGzip:
+                    out["damaged"] = True
             out["body"] = body
     except error.HTTPError as e:
         out["status"], out["error"] = e.code, f"HTTP {e.code}"
@@ -163,15 +170,19 @@ def _get(url, max_bytes, deadline):
     return out
 
 
+class DamagedGzip(Exception):
+    """A gzip file that is corrupt or cut short."""
+
+
 def gunzip(data, limit=SITEMAP_LIMIT):
-    """Return (bytes, too_big). Leaves non-gzip data alone."""
+    """Return (bytes, too_big). Leaves non-gzip data alone; raises DamagedGzip for corrupt/truncated gzip."""
     if data[:2] != b"\x1f\x8b":
         return data, False
     try:
         raw = gzip.GzipFile(fileobj=io.BytesIO(data)).read(limit + 1)
         return raw, len(raw) > limit
-    except (OSError, EOFError):
-        return data, False
+    except (OSError, EOFError, zlib.error):
+        raise DamagedGzip("damaged gzip")
 
 
 # --------------------------------------------------------------------------- sitemap reading
@@ -314,7 +325,14 @@ def read_sitemap(url, depth=0, seen=None):
         rep["redirect"] = r["url"]
         if not same_site(b.hostname, (a.hostname or "").lower().removeprefix("www.")):
             rep["problems"].append(f"redirects to another website ({r['url']})")
-    body, big = (gunzip(r["body"]) if r["body"][:2] == b"\x1f\x8b" else (r["body"], False))
+    if r.get("damaged"):
+        rep["problems"].append("is a damaged gzip file (corrupt or cut short); re-create or re-upload it")
+        return rep
+    try:
+        body, big = gunzip(r["body"])
+    except DamagedGzip:
+        rep["problems"].append("is a damaged gzip file (corrupt or cut short); re-create or re-upload it")
+        return rep
     if r["too_big"] or big or len(body) > SITEMAP_LIMIT:
         rep["problems"].append("is larger than the 50MB limit for one sitemap; split it into several files")
         return rep
@@ -470,8 +488,9 @@ def load_client(path):
 
 
 def save_private(path, data):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
     fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump(data, f)
     os.replace(path + ".tmp", path)
@@ -523,7 +542,7 @@ def setup(client_path, open_browser=True):
 
         def do_GET(self):
             q = parse.parse_qs(parse.urlsplit(self.path).query)
-            if q.get("state", [""])[0] != state:
+            if not secrets.compare_digest(q.get("state", [""])[0].encode(), state.encode()):
                 self.send_response(400); self.end_headers(); self.wfile.write(b"Unexpected request."); return
             got.update({k: v[0] for k, v in q.items()})
             ok = "code" in got
@@ -560,7 +579,10 @@ def setup(client_path, open_browser=True):
     if "refresh_token" not in tok:
         raise SetupError("Google did not return a lasting login. Remove this app's access in your Google account and run setup again.")
     email = id_email(tok.get("id_token", ""))
-    if "webmasters" not in tok.get("scope", "webmasters"):
+    scope = tok.get("scope") or ""
+    if not scope:
+        raise SetupError("Google did not say which access was granted, so Search Console access cannot be confirmed. Run setup again.")
+    if "webmasters" not in scope:
         raise SetupError("Search Console access was not allowed on Google's screen. Run setup again and tick the Search Console box.")
     save_private(TOKEN_FILE, {"client_id": client["client_id"], "client_secret": client["client_secret"],
                               "refresh_token": tok["refresh_token"], "access_token": tok.get("access_token"),
@@ -1011,9 +1033,12 @@ def notify(reports):
 
 
 def main(argv):
-    if not argv or argv[0] in ("-h", "--help"):
+    if not argv:
         print(__doc__)
-        return 0 if argv else 2
+        return 2
+    if any(a in ("-h", "--help") for a in argv):
+        print(__doc__)
+        return 0
     cmd, rest = argv[0], argv[1:]
     opts = {"site": None, "sites": SITES_FILE, "json": False, "force": False, "dry-run": False, "inspect": str(INSPECT_DEFAULT)}
     pos = []
@@ -1022,6 +1047,8 @@ def main(argv):
         a = rest[i]
         if a in ("--json", "--force", "--dry-run"):
             opts[a[2:]] = True
+        elif a.split("=", 1)[0] in ("--site", "--sites", "--inspect") and "=" in a:
+            opts[a[2:].split("=", 1)[0]] = a.split("=", 1)[1]
         elif a in ("--site", "--sites", "--inspect"):
             if i + 1 >= len(rest) or rest[i + 1].startswith("--"):
                 print(f"{a} needs a value.", file=sys.stderr)
