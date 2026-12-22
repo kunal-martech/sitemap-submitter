@@ -1,18 +1,15 @@
 # Sitemap Submitter
 
-**Keeps every client's sitemap healthy and in Google, automatically.** One command checks all your client websites' sitemaps, tells Google about new or changed ones through the official Search Console API, shows which pages were added or removed, and checks whether the new pages are actually in Google.
+**Keeps every client's sitemap healthy and in Google, automatically, for agencies and freelancers who look after many websites.** One command checks all your client websites' sitemaps, tells Google about new or changed ones through the official Search Console API, shows which pages were added or removed, and checks whether the new pages are actually in Google.
 
 Python 3 only; nothing to install.
 
-## Results
+```
+python3 sitemap_submitter.py check   # validate every sitemap, no Google login needed
+python3 sitemap_submitter.py run     # also read Google's status and submit what changed
+```
 
-- **Checked 23 client websites and about 241,000 pages in 88 seconds**, by reading each site's sitemaps the way search engines do and running every check on your own computer.
-- **Found 6 real sitemap problems across client sites in its first week**, including outdated sitemap addresses in robots.txt, a sitemap that no longer existed, fake "last modified" dates and a www/non-www mismatch, by checking each sitemap against what Google and the sitemap rules expect.
-- **Submitted 18 new or changed sitemaps in its first week and skipped every unchanged one**, by remembering each sitemap's pages and submitting only when they really change.
-- **Brought false "broken sitemap" reports on 3 client sites down to zero**, by limiting how many files it loads from one server at a time and retrying calmly when a server is busy.
-- **Closed all 5 high and 9 medium issues from an independent review**, locked in by 54 automated tests.
-
-## Example report
+Sample output of `run`:
 
 ```
 SITEMAP CHECK - 27 Nov 2026, 09:45
@@ -32,6 +29,14 @@ Pages added since last run: 12    Pages removed: 2
 ```
 
 The example uses made-up websites.
+
+## Results
+
+- **Checked 23 client websites and about 241,000 pages in 88 seconds**, by reading each site's sitemaps the way search engines do and running every check on your own computer.
+- **Found 6 real sitemap problems across client sites in its first week**, including outdated sitemap addresses in robots.txt, a sitemap that no longer existed, fake "last modified" dates and a www/non-www mismatch, by checking each sitemap against what Google and the sitemap rules expect.
+- **Submitted 18 new or changed sitemaps in its first week and skipped every unchanged one**, by remembering each sitemap's pages and submitting only when they really change.
+- **Brought false "broken sitemap" reports on 3 client sites down to zero**, by limiting how many files it loads from one server at a time and retrying calmly when a server is busy.
+- **Closed all 5 high and 9 medium issues from an independent review**, locked in by 54 automated tests.
 
 ## Why not "ping" Google?
 
